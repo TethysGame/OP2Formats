@@ -6,6 +6,23 @@ the version is 0.x, a breaking change raises the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `GameFiles::from_memory`: a game folder's files held in memory, each by its path relative to the folder (the
+  caller strips the picked folder's own name; `Outpost2.exe` must be at the top), for builds that can't read the install
+  by path (a browser page given a picked folder, wasm). Lookups follow `GameFiles::open`: file names in any case, OPU's
+  `base` over its `maps` over the game folder, then the `.vol` archives in path order. Only the files the lookups
+  resolve to are kept. `root()` is empty; `loose_path` gives paths relative to the game folder, which `read` takes.
+- `GameFiles::read_loose`: the loose file a name resolves to, from disk or memory.
+- `GameFiles::cache_key`: what a per-install cache keys on: the folder on disk, a key of the instance's own for files
+  from memory.
+
+### Changed
+
+- `Exe::open` (so `GameExe::of`) and `mission::missions` read through `GameFiles::read_loose`, so they work on files
+  from memory; on disk they read the same files with the same errors. `GameExe::of` caches by `GameFiles::cache_key`.
+- The crate checks for `wasm32-unknown-unknown` with every feature but `fetch-opu`.
+
 ## [0.6.0] - 2026-11-20
 
 Saved games (`.op2`), with OPU 1.4.x's save layout. No breaking changes.

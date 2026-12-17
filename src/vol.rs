@@ -117,6 +117,14 @@ impl VolArchive {
         Ok(entries)
     }
 
+    /// The whole archive, when [`Self::parse`] read it from memory.
+    pub(crate) fn memory_bytes(&self) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Memory(data) => Some(data),
+            Storage::File(_) => None,
+        }
+    }
+
     pub fn entries(&self) -> &[VolEntry] {
         &self.entries
     }
@@ -177,12 +185,16 @@ impl VolArchive {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A two-file archive, uncompressed.
     fn sample() -> Vec<u8> {
-        let files: [(&str, &[u8]); 2] = [("a.txt", b"hello"), ("B.MAP", b"map!")];
+        build(&[("a.txt", b"hello"), ("B.MAP", b"map!")])
+    }
+
+    /// An archive of `files`, uncompressed.
+    pub(crate) fn build(files: &[(&str, &[u8])]) -> Vec<u8> {
         let names: Vec<u8> = files.iter().flat_map(|(n, _)| n.bytes().chain([0])).collect();
         let mut vols = (names.len() as u32).to_le_bytes().to_vec();
         vols.extend(&names);
@@ -191,7 +203,7 @@ mod tests {
         }
         let header_len = 8 + 8 + vols.len() + 8 + 14 * files.len();
         let (mut blocks, mut index, mut name_at) = (Vec::new(), Vec::new(), 0);
-        for (n, data) in files {
+        for &(n, data) in files {
             index.extend((name_at as u32).to_le_bytes());
             index.extend(((8 + header_len + blocks.len()) as u32).to_le_bytes());
             index.extend((data.len() as u32).to_le_bytes());

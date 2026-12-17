@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use op2_formats::exe::GameExe;
 use op2_formats::render::MapTilesets;
 use op2_formats::{GameFiles, Map, Tileset};
 
@@ -257,4 +258,56 @@ fn music_and_sound_effects_parse() {
         }
     }
     assert!(n > 200, "only {n} wav files in .vol archives");
+}
+
+/// The install's files, read into memory, answer every lookup as the folder does: the same map names, loose files and
+/// archives, and the same bytes for each name. Needs the OPU folder inside the game folder (only that one is read).
+#[test]
+fn an_install_in_memory_reads_as_on_disk() {
+    let Some(disk) = game() else { return };
+    let root = disk.root().to_path_buf();
+    if op2_formats::install::resolve_ci(&root, Path::new("OPU")).is_none() {
+        eprintln!("skipping: no OPU folder in {}", root.display());
+        return;
+    }
+    // The game folder's own files and everything under OPU, as a browser's folder picker gives them.
+    let mut files = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                if rel.to_ascii_lowercase().starts_with("opu") {
+                    stack.push(path);
+                }
+            } else {
+                files.push((rel, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mem = GameFiles::from_memory(files).unwrap();
+
+    let rel = |p: PathBuf| p.strip_prefix(&root).map(Path::to_path_buf).unwrap_or(p);
+    assert_eq!(disk.map_names(), mem.map_names());
+    let mut loose: [Vec<PathBuf>; 2] = [disk.loose_files().map(rel).collect(), mem.loose_files().collect()];
+    loose.iter_mut().for_each(|l| l.sort());
+    assert_eq!(loose[0], loose[1]);
+    let vols = |f: &GameFiles| f.vols().map(|(n, v)| (n.to_string(), v.entries().len())).collect::<Vec<_>>();
+    assert_eq!(vols(&disk), vols(&mem));
+    let names = loose[0].iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let in_vols: Vec<String> = disk.vols().flat_map(|(_, v)| v.entries().iter().map(|e| e.name.clone())).collect();
+    for name in names.chain(in_vols) {
+        let (d, m) = (disk.read(&name).unwrap(), mem.read(&name).unwrap());
+        assert!(d.0 == m.0, "{name}: {} and {}", d.1, m.1);
+    }
+
+    // The readers that read loose files by path: the exe's tables and the mission DLLs.
+    assert_eq!(GameExe::of(&disk).unwrap(), GameExe::of(&mem).unwrap());
+    let missions = |f: &GameFiles| {
+        op2_formats::mission::missions(f).into_iter().map(|(p, m)| (rel(p), format!("{m:?}"))).collect::<Vec<_>>()
+    };
+    let found = missions(&disk);
+    assert!(found.len() > 100, "{} missions", found.len());
+    assert_eq!(found, missions(&mem));
 }

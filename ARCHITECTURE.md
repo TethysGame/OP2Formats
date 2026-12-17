@@ -85,8 +85,9 @@ Rust programs use op2-formats directly; everything else goes through the C inter
   data files, written by bufke for op2-rs and extended here; `docs/README.md` and `docs-community/README.md` list
   which formats are read. Formats follow OutpostUniverse/OP2Utility.
 - **Entry point:** `GameFiles::open(dir)` indexes an install the way the game layers it: OPU's loose files first,
-  then the game folder, then the `.vol` archives. Readers take a `GameFiles` (`read_map`, `Sprites::open`,
-  `Rules::load`, ...) or plain bytes (`Map::parse`, `ArtFile::parse`, ...).
+  then the game folder, then the `.vol` archives. `GameFiles::from_memory(files)` layers the same files held in
+  memory (a browser or wasm build given the player's picked folder). Readers take a `GameFiles` (`read_map`,
+  `Sprites::open`, `Rules::load`, ...) or plain bytes (`Map::parse`, `ArtFile::parse`, ...).
 - **Tables from the exe:** `exe::Exe` reads PE sections; `GameExe::of(files)` reads and checks every table the game
   keeps in its code and data (unit art, armor values, sound and music names, build lists, cell types, cursors),
   decoding a few functions' stores with `iced-x86`. It is cached per game folder (`cache::FolderCache`). Nothing

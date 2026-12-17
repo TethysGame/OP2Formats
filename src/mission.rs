@@ -179,7 +179,10 @@ pub fn missions(files: &GameFiles) -> Vec<(PathBuf, MissionDll)> {
     let mut found: Vec<(PathBuf, MissionDll)> = files
         .loose_files()
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
-        .filter_map(|p| MissionDll::open(&p).ok().map(|m| (p, m)))
+        .filter_map(|p| {
+            let (data, _) = files.read_loose(&p.file_name()?.to_string_lossy()).ok()?;
+            MissionDll::parse(&data).ok().map(|m| (p, m))
+        })
         .collect();
     found.sort_by_key(|(p, _)| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()));
     found
