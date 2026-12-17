@@ -186,12 +186,13 @@ pub struct CellType {
 }
 
 impl GameExe {
-    /// The tables of `files`' Outpost2.exe, read on the first call for that game folder and shared after (about
+    /// The tables of `files`' Outpost2.exe, read on the first call for that game folder (for files from memory, that
+    /// [`GameFiles`]: [`GameFiles::cache_key`]) and shared after (about
     /// 4 ms: the file's hash and a few thousand decoded instructions). A failed read isn't kept: the next call tries
     /// again.
     pub fn of(files: &GameFiles) -> Result<Arc<GameExe>, Error> {
         static CACHE: crate::cache::FolderCache<GameExe> = crate::cache::FolderCache::new();
-        CACHE.get_or_try(files.root(), || Self::read(&Exe::open(files)?))
+        CACHE.get_or_try(files.cache_key(), || Self::read(&Exe::open(files)?))
     }
 
     /// Every table of `exe`. A table that fails its check is an error naming the file and the table; the SHA-1 only
@@ -279,8 +280,8 @@ impl Exe {
 
     /// `Outpost2.exe` from the game folder.
     pub fn open(files: &GameFiles) -> Result<Self, Error> {
-        let path = files.loose_path("Outpost2.exe").ok_or_else(|| Error::NotFound("Outpost2.exe".into()))?;
-        let exe = Self::parse(std::fs::read(&path).map_err(|e| Error::Io { path: path.display().to_string(), source: e })?)?;
+        let (data, path) = files.read_loose("Outpost2.exe")?;
+        let exe = Self::parse(data)?;
         Ok(Self { path: path.display().to_string(), ..exe })
     }
 
