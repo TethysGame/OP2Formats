@@ -289,10 +289,14 @@ fn an_install_in_memory_reads_as_on_disk() {
     let mem = GameFiles::from_memory(files).unwrap();
 
     let rel = |p: PathBuf| p.strip_prefix(&root).map(Path::to_path_buf).unwrap_or(p);
+    // Paths compare in any case: on a case-insensitive file system a folder found on disk takes the spelling looked
+    // for first, while files from memory keep the spelling given.
+    let fold = |p: &Path| p.to_string_lossy().to_ascii_lowercase();
     assert_eq!(disk.map_names(), mem.map_names());
     let mut loose: [Vec<PathBuf>; 2] = [disk.loose_files().map(rel).collect(), mem.loose_files().collect()];
-    loose.iter_mut().for_each(|l| l.sort());
-    assert_eq!(loose[0], loose[1]);
+    loose.iter_mut().for_each(|l| l.sort_by_key(|p| fold(p)));
+    let folded = |l: &[PathBuf]| l.iter().map(|p| fold(p)).collect::<Vec<_>>();
+    assert_eq!(folded(&loose[0]), folded(&loose[1]));
     let vols = |f: &GameFiles| f.vols().map(|(n, v)| (n.to_string(), v.entries().len())).collect::<Vec<_>>();
     assert_eq!(vols(&disk), vols(&mem));
     let names = loose[0].iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -305,7 +309,8 @@ fn an_install_in_memory_reads_as_on_disk() {
     // The readers that read loose files by path: the exe's tables and the mission DLLs.
     assert_eq!(GameExe::of(&disk).unwrap(), GameExe::of(&mem).unwrap());
     let missions = |f: &GameFiles| {
-        op2_formats::mission::missions(f).into_iter().map(|(p, m)| (rel(p), format!("{m:?}"))).collect::<Vec<_>>()
+        let found = op2_formats::mission::missions(f).into_iter();
+        found.map(|(p, m)| (fold(&rel(p)), format!("{m:?}"))).collect::<Vec<_>>()
     };
     let found = missions(&disk);
     assert!(found.len() > 100, "{} missions", found.len());
