@@ -119,6 +119,9 @@ fn block(raw: &[u8], pos: usize) -> Result<(Vec<u8>, usize), Error> {
     Ok((data, pos + 4 + len))
 }
 
+/// The most one NSIS block may unpack to: far more than any real installer's.
+const MAX_UNPACKED: usize = 1 << 30;
+
 /// Decompresses NSIS's LZMA: the properties byte and a u32 dictionary size, then the raw stream, which just ends.
 fn lzma(stream: &[u8]) -> Result<Vec<u8>, Error> {
     let props = stream.get(..5).ok_or(Error::Truncated { offset: 0, wanted: 5 })?;
@@ -132,7 +135,8 @@ fn lzma(stream: &[u8]) -> Result<Vec<u8>, Error> {
     // that brings keeps the bytes decoded with it.
     r.set_defer_errors(true);
     let mut out = Vec::new();
-    match r.read_to_end(&mut out) {
+    match r.take(MAX_UNPACKED as u64 + 1).read_to_end(&mut out) {
+        Ok(_) if out.len() > MAX_UNPACKED => Err(Error::Invalid("an LZMA stream in the NSIS installer unpacks past 1 GiB".into())),
         Ok(_) => Ok(out),
         // NSIS streams carry no end marker; running out of input after the last byte is the normal end.
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => Ok(out),

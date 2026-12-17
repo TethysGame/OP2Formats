@@ -312,7 +312,7 @@ impl<'a> Pe<'a> {
 
     fn bytes_at(&self, rva: u32, len: usize) -> Option<&'a [u8]> {
         let o = self.offset(rva)?;
-        self.data.get(o..o + len)
+        self.data.get(o..o.checked_add(len)?)
     }
 
     /// A NUL-terminated string (Windows-1252, read as Latin-1 like the game's other text).
@@ -330,6 +330,11 @@ impl<'a> Pe<'a> {
         let w = |o: usize| u32::from_le_bytes(dir[o..o + 4].try_into().unwrap());
         let (address_count, name_count) = (w(20) as usize, w(24) as usize);
         let (addresses, names, ordinals) = (w(28), w(32), w(36));
+        // The name and ordinal tables must lie in the file before their counts size anything.
+        let table = |rva: u32, width: usize| name_count.checked_mul(width).and_then(|len| self.bytes_at(rva, len)).is_some();
+        if !table(names, 4) || !table(ordinals, 2) {
+            return Err(bad());
+        }
         let mut out = Vec::with_capacity(name_count);
         let mut name_ordinals = Vec::with_capacity(name_count);
         for i in 0..name_count {
@@ -497,6 +502,14 @@ mod tests {
         let incomplete = dll(&[("DescBlock", desc_block(-1, 2, 12, 0)), ("MapName", text("a.map"))], 224);
         assert!(MissionDll::parse(&incomplete).unwrap_err().to_string().contains("LevelDesc"));
         assert!(MissionDll::parse(b"not a PE file").is_err());
+    }
+
+    #[test]
+    fn an_export_count_past_the_file_is_refused() {
+        // The export directory opens the one section, at file offset 0x200; its name count is at +24.
+        let mut d = dll(&[("DescBlock", desc_block(-1, 2, 12, 0))], 224);
+        d[0x200 + 24..0x200 + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(MissionDll::parse(&d).unwrap_err().to_string().contains("export table"));
     }
 
     #[test]

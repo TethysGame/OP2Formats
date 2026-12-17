@@ -6,6 +6,25 @@ the version is 0.x, a breaking change raises the minor version.
 
 ## [Unreleased]
 
+Sizes read from a file are checked before they size an allocation or an unpacking, so a damaged or crafted file
+fails cleanly instead of claiming gigabytes.
+
+### Added
+
+- `Cinepak::try_new` and `Cinepak::MAX_SIDE` (4096): a decoder for a frame size read from a file.
+- `art::MAX_CANVAS_SIDE` and `pe_res::MAX_DIB_SIDE` (both 4096).
+
+### Changed
+
+- `Cinepak::new` panics on a side of 0 or past 4096; use `try_new` for sizes from a file.
+- Bitmap resources with a side past 4096 are refused (was 16384); the game's are 640x480 at most.
+- Composited sprites (`Sprites::frame_rgba`, `frame_rgba_aligned`, `units::tank_sprite`) return an error for a canvas
+  past 4096 a side.
+- Unpacking stops at a bound: an Inno Setup header block at 256 MiB, an NSIS block at 1 GiB, a zip entry one byte
+  past its stated size.
+- A file-backed `.vol` entry reserves no more than the file holds; a tileset, a mission DLL's export tables and an
+  OPU installer (by its size) are checked against the file before their counts size anything.
+
 ## [0.6.0] - 2026-11-20
 
 Saved games (`.op2`), with OPU 1.4.x's save layout. No breaking changes.
