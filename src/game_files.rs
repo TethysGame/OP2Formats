@@ -406,8 +406,11 @@ mod tests {
         let mem = GameFiles::from_memory(given).unwrap();
 
         let rel = |p: PathBuf| p.strip_prefix(&root).map(Path::to_path_buf).unwrap_or(p);
+        // Paths compare in any case: on a case-insensitive file system a folder found on disk takes the spelling
+        // looked for first, while files from memory keep the spelling given.
+        let fold = |p: &Path| p.to_string_lossy().to_ascii_lowercase();
         let source = |s: Source| match s {
-            Source::Loose(p) => Source::Loose(rel(p)).to_string(),
+            Source::Loose(p) => Source::Loose(rel(p)).to_string().to_ascii_lowercase(),
             vol => vol.to_string(),
         };
         for name in [
@@ -420,7 +423,7 @@ mod tests {
                 (Err(Error::NotFound(_)), Err(Error::NotFound(_))) => {}
                 (d, m) => panic!("{name}: {:?} and {:?}", d.map(|r| r.1), m.map(|r| r.1)),
             }
-            assert_eq!(disk.loose_path(name).map(rel), mem.loose_path(name), "{name}");
+            assert_eq!(disk.loose_path(name).map(|p| fold(&rel(p))), mem.loose_path(name).map(|p| fold(&p)), "{name}");
             // The path loose_path gives reads the same file, with either separator.
             if let Some(path) = mem.loose_path(name) {
                 let path = path.to_string_lossy().into_owned();
@@ -438,7 +441,8 @@ mod tests {
         let kept = mem.memory.as_ref().unwrap().files.len();
         assert_eq!(kept, mem.loose_files().count() - mem.vols().count());
         assert_eq!(disk.map_names(), mem.map_names());
-        let mut loose: [Vec<PathBuf>; 2] = [disk.loose_files().map(rel).collect(), mem.loose_files().collect()];
+        let mut loose: [Vec<String>; 2] =
+            [disk.loose_files().map(|p| fold(&rel(p))).collect(), mem.loose_files().map(|p| fold(&p)).collect()];
         loose.iter_mut().for_each(|l| l.sort());
         assert_eq!(loose[0], loose[1]);
         assert_eq!(disk.vols().map(|(n, _)| n).collect::<Vec<_>>(), mem.vols().map(|(n, _)| n).collect::<Vec<_>>());
