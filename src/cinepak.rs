@@ -36,9 +36,25 @@ fn be24(d: &[u8], i: usize) -> Result<usize, Error> {
 }
 
 impl Cinepak {
+    /// The largest side `try_new` accepts; the game's movies are 640x480.
+    pub const MAX_SIDE: u32 = 4096;
+
+    /// A decoder for frames of `width` x `height`.
+    ///
+    /// # Panics
+    /// If a side is 0 or past `MAX_SIDE`; use `try_new` for sizes read from a file.
     pub fn new(width: u32, height: u32) -> Self {
+        Self::try_new(width, height).expect("Cinepak frame size")
+    }
+
+    /// A decoder for frames of `width` x `height`, refusing a side of 0 or past `MAX_SIDE` before the frame buffer
+    /// is made.
+    pub fn try_new(width: u32, height: u32) -> Result<Self, Error> {
+        if !(1..=Self::MAX_SIDE).contains(&width) || !(1..=Self::MAX_SIDE).contains(&height) {
+            return Err(Error::Invalid(format!("Cinepak frame size {width}x{height}")));
+        }
         let books = || vec![[[[0u8; 3]; 4]; 256]; MAX_STRIPS];
-        Self { width, height, rgb: vec![0; (width * height * 3) as usize], v1: books(), v4: books() }
+        Ok(Self { width, height, rgb: vec![0; width as usize * height as usize * 3], v1: books(), v4: books() })
     }
 
     /// Decodes one frame on top of the previous picture. An empty frame repeats the picture.
@@ -287,5 +303,13 @@ mod tests {
         // u = 10: r = y, g = y - 5, b = y + 20.
         assert_eq!(px(4, 0), &[100, 95, 120]);
         assert_eq!(px(7, 3), &[100, 95, 120]);
+    }
+
+    #[test]
+    fn frame_sizes_past_the_cap_are_refused() {
+        for (w, h) in [(0, 4), (4, 0), (Cinepak::MAX_SIDE + 1, 4), (u32::MAX, u32::MAX)] {
+            assert!(Cinepak::try_new(w, h).is_err(), "{w}x{h}");
+        }
+        assert!(Cinepak::try_new(640, 480).is_ok());
     }
 }

@@ -357,7 +357,9 @@ impl Dib {
         if icon {
             height /= 2;
         }
-        if width <= 0 || width > 16384 || height == 0 || height > 16384 {
+        // A side past `MAX_DIB_SIDE` would have the RGBA buffer claim more than 64 MiB before any pixel is read
+        // (RLE data can legitimately be far smaller than the image).
+        if width <= 0 || width as u32 > MAX_DIB_SIDE || height == 0 || height > MAX_DIB_SIDE {
             return Err(Error::Invalid(format!("DIB size {width}x{raw_height}")));
         }
         let width = width as u32;
@@ -483,6 +485,9 @@ fn scale_mask(v: u32, mask: u32) -> u8 {
     let c = (v & mask) >> shift;
     ((c * 255 + ((1 << bits) - 1) / 2) / ((1 << bits) - 1)) as u8
 }
+
+/// The largest side of a bitmap resource read; the game's are 640x480 at most.
+pub const MAX_DIB_SIDE: u32 = 4096;
 
 /// BI_RLE8 / BI_RLE4, rows in file order (bottom-up unless the caller says otherwise).
 fn decode_rle(src: &[u8], w: usize, h: usize, four: bool) -> Result<Vec<u8>, Error> {
@@ -872,5 +877,16 @@ mod tests {
     fn rejects_garbage() {
         assert!(PeResources::parse(b"MZ".to_vec()).is_err());
         assert!(PeResources::parse(vec![0; 64]).is_err());
+    }
+
+    #[test]
+    fn sides_past_the_cap_are_refused() {
+        // A few bytes of RLE could otherwise claim a 1 GiB RGBA buffer.
+        let side = MAX_DIB_SIDE as i32 + 1;
+        for (w, h) in [(side, 2), (4, side)] {
+            let mut d = dib_header(w, h, 8, 1, 4);
+            d.extend_from_slice(&[0, 1]);
+            assert!(Dib::parse(&d).unwrap_err().to_string().contains("DIB size"), "{w}x{h}");
+        }
     }
 }

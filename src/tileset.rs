@@ -85,7 +85,11 @@ fn check_dims(width: i64, height: i64, bit_depth: u32) -> Result<u32, Error> {
 }
 
 fn decode<'a>(height: u32, palette: &[[u8; 3]; 256], row: impl Fn(u32) -> Result<&'a [u8], Error>) -> Result<Tileset, Error> {
-    let mut indices = Vec::with_capacity((TILE_SIZE * height) as usize);
+    // The first and last rows bound the pixel data, so a header claiming more rows than the file holds fails here,
+    // before the reservation.
+    row(0)?;
+    row(height - 1)?;
+    let mut indices = Vec::with_capacity(TILE_SIZE as usize * height as usize);
     for y in 0..height {
         indices.extend_from_slice(&row(y)?[..TILE_SIZE as usize]);
     }
@@ -123,7 +127,7 @@ fn parse_bmp(data: &[u8]) -> Result<Tileset, Error> {
     let bottom_up = raw_height > 0;
     decode(height, &palette, |y| {
         let src_row = if bottom_up { height - 1 - y } else { y } as usize;
-        Reader::at(data, pixel_offset + src_row * stride).bytes(stride)
+        row_at(data, pixel_offset, src_row, stride)
     })
 }
 
@@ -206,7 +210,14 @@ fn parse_pbmp(data: &[u8]) -> Result<Tileset, Error> {
     r.u32()?;
     let pixel_start = r.pos();
     let stride = TILE_SIZE as usize;
-    decode(height, &palette, |y| Reader::at(data, pixel_start + y as usize * stride).bytes(stride))
+    decode(height, &palette, |y| row_at(data, pixel_start, y as usize, stride))
+}
+
+/// Row `y` of pixel data starting at `start`, with the offset's arithmetic checked (a 32-bit `usize` overflows on a
+/// height near `i32::MAX`).
+fn row_at(data: &[u8], start: usize, y: usize, stride: usize) -> Result<&[u8], Error> {
+    let at = y.checked_mul(stride).and_then(|o| o.checked_add(start)).ok_or(Error::Truncated { offset: start, wanted: stride })?;
+    Reader::at(data, at).bytes(stride)
 }
 
 #[cfg(test)]
@@ -247,5 +258,21 @@ mod tests {
         assert_eq!(&bmp[54 + 4..54 + 8], &[255 - 1, 3, 1, 4], "palette entry 1 in BGR order, fourth byte kept");
         assert_eq!(Tileset::parse(&bmp).unwrap().rgba(), Tileset::parse(&p).unwrap().rgba());
         assert!(pbmp_to_bmp(&p[..p.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn a_height_past_the_pixel_data_is_refused() {
+        // 2^30 rows claimed, one tile's worth present: refused at the last row's offset, before 32 GiB is reserved
+        // (a refusal while copying rows would stop at row 32).
+        let past_the_rows = |r: Result<Tileset, Error>| matches!(r, Err(Error::Truncated { offset, .. }) if offset > 1 << 30);
+        let mut p = pbmp();
+        p[24..28].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        assert!(past_the_rows(Tileset::parse(&p)));
+        let mut b = pbmp_to_bmp(&pbmp()).unwrap();
+        b[22..26].copy_from_slice(&(-(1i32 << 30)).to_le_bytes());
+        assert!(past_the_rows(Tileset::parse(&b)));
+        // Bottom-up, the first row read is already the one past the data.
+        b[22..26].copy_from_slice(&(1i32 << 30).to_le_bytes());
+        assert!(past_the_rows(Tileset::parse(&b)));
     }
 }

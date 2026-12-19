@@ -160,7 +160,9 @@ impl VolArchive {
                     e => e,
                 })?;
                 let len = (u32::from_le_bytes(head[4..8].try_into().expect("4 bytes")) & LENGTH_MASK) as usize;
-                let mut data = Vec::with_capacity(len);
+                // Reserve no more than the file still holds: a damaged length must not claim gigabytes up front.
+                let left = f.metadata().map_err(io)?.len().saturating_sub(entry.block_offset as u64 + 8);
+                let mut data = Vec::with_capacity(len.min(usize::try_from(left).unwrap_or(usize::MAX)));
                 f.take(len as u64).read_to_end(&mut data).map_err(io)?;
                 if data.len() < len {
                     return Err(Error::Truncated { offset: entry.block_offset + 8 + data.len(), wanted: len - data.len() });
@@ -240,6 +242,19 @@ pub(crate) mod tests {
             assert_eq!(vol.entries().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.txt", "B.MAP"]);
             assert_eq!(&*vol.data(vol.find("A.TXT").unwrap()).unwrap(), b"hello");
             assert_eq!(&*vol.data(vol.find("b.map").unwrap()).unwrap(), b"map!");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_block_length_past_the_file_is_truncated() {
+        let mut bytes = sample();
+        let at = VolArchive::parse(bytes.clone()).unwrap().find("a.txt").unwrap().block_offset;
+        bytes[at + 4..at + 8].copy_from_slice(&LENGTH_MASK.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("op2-formats-vol-long-{}.vol", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        for vol in [VolArchive::parse(bytes).unwrap(), VolArchive::open(&path).unwrap()] {
+            assert!(matches!(vol.stored(vol.find("a.txt").unwrap()), Err(Error::Truncated { .. })));
         }
         let _ = std::fs::remove_file(&path);
     }

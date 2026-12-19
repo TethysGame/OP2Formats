@@ -439,18 +439,26 @@ pub fn second_barrel(art: &ArtFile, turret_anim: usize) -> (i32, i32) {
         .map_or((0, 0), |[x, y]| (x as i32, y as i32))
 }
 
+/// Positions of each image's top-left relative to the chassis reference point.
+fn overlay_origins(chassis: &Sprite, turret: &Sprite, offset: (i32, i32)) -> ((i32, i32), (i32, i32)) {
+    ((-chassis.hotspot.0, -chassis.hotspot.1), (offset.0 - turret.hotspot.0, offset.1 - turret.hotspot.1))
+}
+
+/// The canvas `overlay` draws on, (min_x, min_y, max_x, max_y) with max exclusive.
+fn overlay_bounds(chassis: &Sprite, turret: &Sprite, offset: (i32, i32)) -> (i32, i32, i32, i32) {
+    let (c0, t0) = overlay_origins(chassis, turret, offset);
+    let x1 = (c0.0 + chassis.image.width as i32).max(t0.0 + turret.image.width as i32);
+    let y1 = (c0.1 + chassis.image.height as i32).max(t0.1 + turret.image.height as i32);
+    (c0.0.min(t0.0), c0.1.min(t0.1), x1, y1)
+}
+
 /// Draws `turret` over `chassis` (both with hotspots), the turret's hotspot placed at the
 /// chassis hotspot plus `offset`. The result's canvas grows to fit both.
 pub fn overlay(chassis: &Sprite, turret: &Sprite, offset: (i32, i32)) -> Sprite {
-    // Positions of each image's top-left relative to the chassis reference point.
-    let c0 = (-chassis.hotspot.0, -chassis.hotspot.1);
-    let t0 = (offset.0 - turret.hotspot.0, offset.1 - turret.hotspot.1);
-    let x0 = c0.0.min(t0.0);
-    let y0 = c0.1.min(t0.1);
-    let x1 = (c0.0 + chassis.image.width as i32).max(t0.0 + turret.image.width as i32);
-    let y1 = (c0.1 + chassis.image.height as i32).max(t0.1 + turret.image.height as i32);
+    let (c0, t0) = overlay_origins(chassis, turret, offset);
+    let (x0, y0, x1, y1) = overlay_bounds(chassis, turret, offset);
     let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let mut rgba = vec![0u8; w as usize * h as usize * 4];
     for (img, (ox, oy)) in [(&chassis.image, c0), (&turret.image, t0)] {
         for y in 0..img.height {
             for x in 0..img.width {
@@ -486,7 +494,11 @@ pub fn tank_sprite(
     let turret_anim = set.column(plymouth, column);
     let chassis = sprites.frame_rgba_aligned(chassis_anim, 0, tint)?;
     let turret = sprites.frame_rgba_aligned(turret_anim, 0, tint)?;
-    Ok(overlay(&chassis, &turret, turret_offset(&sprites.art, chassis_anim)))
+    let offset = turret_offset(&sprites.art, chassis_anim);
+    let (x0, y0, x1, y1) = overlay_bounds(&chassis, &turret, offset);
+    crate::art::canvas_side(x0, x1)?;
+    crate::art::canvas_side(y0, y1)?;
+    Ok(overlay(&chassis, &turret, offset))
 }
 
 /// Draws a chassis frame for a vehicle at a rotation: the sprite plus its hotspot.

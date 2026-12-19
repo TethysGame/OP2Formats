@@ -269,7 +269,8 @@ impl Sprites {
         let row_bytes = meta.row_bytes();
         let (w, h) = (meta.width as usize, meta.height as usize);
         let start = self.pixel_base + meta.offset as usize;
-        let data = Reader::at(&self.bmp, start).bytes(row_bytes * h)?;
+        let size = row_bytes.checked_mul(h).ok_or(Error::Truncated { offset: start, wanted: usize::MAX })?;
+        let data = Reader::at(&self.bmp, start).bytes(size)?;
         let mut out = Vec::with_capacity(w * h);
         for row in data.chunks_exact(row_bytes) {
             if meta.is_shadow() {
@@ -299,7 +300,8 @@ impl Sprites {
         for layer in &frame.layers {
             let meta = &self.art.images[layer.image as usize];
             let (x, y) = (layer.x as i32, layer.y as i32);
-            b = (b.0.min(x), b.1.min(y), b.2.max(x + meta.width as i32), b.3.max(y + meta.height as i32));
+            let (w, h) = (i32::try_from(meta.width).unwrap_or(i32::MAX), i32::try_from(meta.height).unwrap_or(i32::MAX));
+            b = (b.0.min(x), b.1.min(y), b.2.max(x.saturating_add(w)), b.3.max(y.saturating_add(h)));
         }
         if b.0 > b.2 { (0, 0, 0, 0) } else { b }
     }
@@ -364,8 +366,8 @@ impl Sprites {
     /// Truck sinks into a Smelter's dock pit and a ConVec into a Structure Factory's.
     fn compose(&self, a: &Animation, f: &Frame, bounds: (i32, i32, i32, i32), tint: Tint) -> Result<Sprite, Error> {
         let (x0, y0, x1, y1) = bounds;
-        let (width, height) = ((x1 - x0) as u32, (y1 - y0) as u32);
-        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let (width, height) = (canvas_side(x0, x1)?, canvas_side(y0, y1)?);
+        let mut rgba = vec![0u8; width as usize * height as usize * 4];
         for layer in &f.layers {
             let meta = self.art.images[layer.image as usize];
             let palette = self.palette(&meta, tint);
@@ -391,6 +393,17 @@ impl Sprites {
         }
         Ok(Sprite { image: Image { width, height, rgba }, hotspot: (a.displacement.0 - x0, a.displacement.1 - y0) })
     }
+}
+
+/// The largest side of a composited canvas; the game's sprites are a few hundred pixels at most.
+pub const MAX_CANVAS_SIDE: u32 = 4096;
+
+/// The side of a canvas spanning `lo..hi`, refused past `MAX_CANVAS_SIDE` before a buffer is made for it.
+pub(crate) fn canvas_side(lo: i32, hi: i32) -> Result<u32, Error> {
+    u32::try_from(hi as i64 - lo as i64)
+        .ok()
+        .filter(|&side| side <= MAX_CANVAS_SIDE)
+        .ok_or_else(|| Error::Invalid(format!("sprite canvas {lo}..{hi} is past {MAX_CANVAS_SIDE} pixels")))
 }
 
 fn pixel(meta: &ImageMeta, palette: &Palette, index: u8) -> [u8; 4] {
@@ -528,6 +541,15 @@ mod tests {
                 let at = ((cy as u32 * s.image.width + cx as u32) * 4) as usize;
                 assert!(s.image.rgba[at + 3] < 255, "opaque truck pixel at frame-local ({x}, {y})");
             }
+        }
+    }
+
+    #[test]
+    fn canvases_past_the_cap_are_refused() {
+        assert_eq!(canvas_side(-5, 10).unwrap(), 15);
+        assert_eq!(canvas_side(0, MAX_CANVAS_SIDE as i32).unwrap(), MAX_CANVAS_SIDE);
+        for (lo, hi) in [(0, MAX_CANVAS_SIDE as i32 + 1), (i32::MIN, i32::MAX), (5, 0)] {
+            assert!(canvas_side(lo, hi).is_err(), "{lo}..{hi}");
         }
     }
 }

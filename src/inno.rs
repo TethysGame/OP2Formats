@@ -541,7 +541,7 @@ fn read_block(r: &mut impl Read) -> Result<Vec<u8>, Error> {
         return Err(Error::Invalid("header block CRC mismatch (damaged or incomplete download?)".into()));
     }
     let stored = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
-    if stored > 256 << 20 {
+    if stored > MAX_HEADER_BLOCK {
         return Err(Error::Invalid("implausible header block size".into()));
     }
     let mut raw = vec![0u8; stored];
@@ -563,16 +563,25 @@ fn read_block(r: &mut impl Read) -> Result<Vec<u8>, Error> {
     let bad = |e: &dyn std::fmt::Display| Error::Invalid(format!("decompressing a header block: {e}"));
     let (props, data) = payload.split_at_checked(5).ok_or_else(|| bad(&"too short"))?;
     let mut out = Vec::new();
-    lzma1_reader(data, props.try_into().unwrap(), u64::MAX)?.read_to_end(&mut out).map_err(|e| bad(&e))?;
+    let limit = MAX_HEADER_BLOCK as u64;
+    lzma1_reader(data, props.try_into().unwrap(), u64::MAX)?.take(limit + 1).read_to_end(&mut out).map_err(|e| bad(&e))?;
+    if out.len() as u64 > limit {
+        return Err(bad(&"it unpacks to more than 256 MiB"));
+    }
     Ok(out)
 }
+
+/// The most a header block may hold, stored or unpacked: far more than any real installer's.
+const MAX_HEADER_BLOCK: usize = 256 << 20;
 
 /// A raw LZMA1 stream as Inno Setup writes it: a properties byte and a u32 dictionary size, then the data.
 /// `size` is the decompressed size, or `u64::MAX` when the stream just ends.
 fn lzma1_reader<R: Read>(input: R, props: &[u8; 5], size: u64) -> Result<lzma_rust2::LzmaReader<R>, Error> {
     let dict = u32::from_le_bytes(props[1..5].try_into().unwrap());
     // As for LZMA2, a dictionary bigger than the data is never used.
-    let dict = if size == u64::MAX { dict } else { dict.min(size.clamp(4096, u32::MAX as u64) as u32) };
+    // An unknown size is a header block's, which never unpacks past `MAX_HEADER_BLOCK`.
+    let size_bound = if size == u64::MAX { MAX_HEADER_BLOCK as u64 } else { size };
+    let dict = dict.min(size_bound.clamp(4096, u32::MAX as u64) as u32);
     lzma_rust2::LzmaReader::new_with_props(input, size, props[0], dict, None)
         .map_err(|e| Error::Invalid(format!("bad LZMA stream: {e}")))
 }

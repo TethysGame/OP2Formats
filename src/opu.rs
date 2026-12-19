@@ -75,7 +75,7 @@ mod imp {
     use std::io::Read;
     use std::path::{Path, PathBuf};
 
-    use super::{Installed, PACKAGE_SHA256, Stage, VERSION};
+    use super::{Installed, PACKAGE_SHA256, PACKAGE_SIZE, Stage, VERSION};
     use crate::{Error, VolArchive};
 
     /// OPU's `base/maps` folders and the game files each gets (OPU's Helper.dll `ExtractGameFiles` table).
@@ -166,7 +166,7 @@ mod imp {
         let result = if package.is_dir() {
             copy_folder(package, &partial, progress)
         } else {
-            fs::read(package).map_err(|e| io(package, e)).and_then(|exe| install_package(&exe, game, &partial, progress))
+            read_package(package).and_then(|exe| install_package(&exe, game, &partial, progress))
         };
         let (files, warnings) = match result {
             Ok(r) => r,
@@ -180,6 +180,19 @@ mod imp {
         }
         fs::rename(&partial, target).map_err(|e| io(target, e))?;
         Ok(Installed { dir: target.to_path_buf(), files, warnings })
+    }
+
+    /// The installer's bytes, refusing a file of the wrong size before reading it whole.
+    fn read_package(package: &Path) -> Result<Vec<u8>, Error> {
+        let io = |e: std::io::Error| Error::Io { path: package.display().to_string(), source: e };
+        let len = fs::metadata(package).map_err(io)?.len();
+        if len != PACKAGE_SIZE {
+            return Err(Error::Invalid(format!(
+                "this isn't OPU {VERSION}'s installer ({} expected, {PACKAGE_SIZE} bytes; this file has {len})",
+                super::PACKAGE_NAME
+            )));
+        }
+        fs::read(package).map_err(io)
     }
 
     /// Checks `exe` is the pinned OPU installer.
@@ -399,12 +412,17 @@ mod imp {
             let body = match method {
                 0 => raw.to_vec(),
                 8 => {
-                    let mut v = Vec::with_capacity(usize_);
-                    flate2::read::DeflateDecoder::new(raw).read_to_end(&mut v).map_err(|e| bad(&e.to_string()))?;
+                    // Deflate packs at most 1032:1, so a size past that is a damaged header; reading stops one byte
+                    // past the stated size, which the check below then refuses.
+                    let mut v = Vec::with_capacity(usize_.min(raw.len().saturating_mul(1032)));
+                    flate2::read::DeflateDecoder::new(raw).take(usize_ as u64 + 1).read_to_end(&mut v).map_err(|e| bad(&e.to_string()))?;
                     v
                 }
                 m => return Err(Error::Unsupported(format!("zip compression method {m} in {name}"))),
             };
+            if body.len() > usize_ {
+                return Err(bad(&format!("{name} unpacks past its stated size")));
+            }
             if body.len() != usize_ || crc32fast::hash(&body) != crc {
                 return Err(bad(&format!("{name} fails its CRC")));
             }
@@ -616,6 +634,53 @@ mod imp {
             let i = zip.windows(6).position(|w| w == b"stored").unwrap();
             zip[i] = b'S';
             assert!(zip_entries(&zip).is_err());
+        }
+
+        #[test]
+        fn a_deflated_entry_stops_at_its_stated_size() {
+            use std::io::Write;
+            // 64 MiB of zeros deflates to about 64 KiB; the entry claims 16 bytes.
+            let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(&vec![0u8; 64 << 20]).unwrap();
+            let body = e.finish().unwrap();
+            let name = b"z";
+            let mut zip = Vec::new();
+            let header = |sig: u32| {
+                let mut h = sig.to_le_bytes().to_vec();
+                h.extend([20, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
+                h.extend(0u32.to_le_bytes()); // CRC
+                h.extend((body.len() as u32).to_le_bytes());
+                h.extend(16u32.to_le_bytes());
+                h.extend((name.len() as u16).to_le_bytes());
+                h.extend([0, 0]);
+                h
+            };
+            zip.extend(header(0x0403_4b50));
+            zip.extend(name);
+            zip.extend(&body);
+            let cd_offset = zip.len() as u32;
+            let mut c = header(0x0201_4b50);
+            c.splice(4..4, [20, 0]);
+            c.extend([0; 10]);
+            c.extend(0u32.to_le_bytes());
+            c.extend(name);
+            zip.extend(&c);
+            zip.extend(0x0605_4b50u32.to_le_bytes());
+            zip.extend([0; 4]);
+            zip.extend(1u16.to_le_bytes());
+            zip.extend(1u16.to_le_bytes());
+            zip.extend((c.len() as u32).to_le_bytes());
+            zip.extend(cd_offset.to_le_bytes());
+            zip.extend([0, 0]);
+            assert!(zip_entries(&zip).unwrap_err().to_string().contains("unpacks past its stated size"));
+        }
+
+        #[test]
+        fn a_package_of_the_wrong_size_is_refused_before_reading() {
+            let path = std::env::temp_dir().join(format!("op2-opu-small-{}.exe", std::process::id()));
+            fs::write(&path, b"MZ").unwrap();
+            assert!(read_package(&path).unwrap_err().to_string().contains("this file has 2"));
+            let _ = fs::remove_file(&path);
         }
 
         #[test]
