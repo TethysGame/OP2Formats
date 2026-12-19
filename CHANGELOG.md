@@ -6,8 +6,12 @@ the version is 0.x, a breaking change raises the minor version.
 
 ## [Unreleased]
 
-Sizes read from a file are checked before they size an allocation or an unpacking, so a damaged or crafted file
-fails cleanly instead of claiming gigabytes.
+## [0.7.0] - 2026-12-19
+
+An install's files held in memory (`GameFiles::from_memory`), for builds that can't read the install by path. Sizes
+read from a file are checked before they size an allocation or an unpacking, so a damaged or crafted file fails
+cleanly instead of claiming gigabytes, and the LZH decoder no longer panics or hangs on a long stream. Breaking:
+`Cinepak::new` panics on a side of 0 or past 4096, and bitmap resources past 4096 a side are refused.
 
 ### Added
 
@@ -21,6 +25,7 @@ fails cleanly instead of claiming gigabytes.
   from memory.
 - `Cinepak::try_new` and `Cinepak::MAX_SIDE` (4096): a decoder for a frame size read from a file.
 - `art::MAX_CANVAS_SIDE` and `pe_res::MAX_DIB_SIDE` (both 4096).
+- `lzh::decompress_limited`: `lzh::decompress` with a cap on the bytes it gives.
 
 ### Changed
 
@@ -35,6 +40,11 @@ fails cleanly instead of claiming gigabytes.
   past its stated size.
 - A file-backed `.vol` entry reserves no more than the file holds; a tileset, a mission DLL's export tables and an
   OPU installer (by its size) are checked against the file before their counts size anything.
+
+### Fixed
+
+- `lzh::decompress` stops before its tree's 16-bit counts wrap (past 65,221 codes), where it could panic or loop
+  forever. The game's streams are at most about 19,000 codes and decode as before.
 
 ## [0.6.0] - 2026-11-20
 
@@ -173,7 +183,8 @@ of Outpost 2, as op2-rs had it at commit `69fb43ff`, with its full history. The 
   downloading it (feature `fetch-opu`).
 - Package metadata for crates.io (repository, description, `rust-version` 1.99).
 
-[Unreleased]: https://github.com/TethysGame/OP2Formats/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/TethysGame/OP2Formats/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/TethysGame/OP2Formats/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/TethysGame/OP2Formats/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/TethysGame/OP2Formats/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/TethysGame/OP2Formats/compare/v0.3.0...v0.4.0
