@@ -90,6 +90,22 @@ pub unsafe extern "C" fn op2f_vol_read(vol: *const Op2fVol, index: usize, out: *
     })
 }
 
+/// Like `op2f_vol_read`, for archives that aren't trusted: an entry whose contents come to more than `max_len`
+/// bytes is `OP2F_STATUS_INVALID_DATA` (the message says which entry) and nothing is decompressed past the cap.
+/// LZH padding can decode a few bytes past the true size, so allow some slack over a known size and truncate.
+///
+/// # Safety
+/// `vol` is a live handle; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op2f_vol_read_limited(vol: *const Op2fVol, index: usize, max_len: usize, out: *mut *mut Op2fBytes) -> Op2fStatus {
+    guard(|| {
+        let vol = &unsafe { obj(vol, "vol") }?.0;
+        let entry = self::index(vol.entries(), index, "entry")?;
+        let data = vol.data_limited(entry, max_len).map_err(lib_err)?.into_owned();
+        unsafe { put(out, Op2fBytes(data)) }
+    })
+}
+
 /// How a `.vol` entry is stored. Only `NONE` and `LZH` are read (the game's archives use nothing else).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,5 +168,22 @@ pub unsafe extern "C" fn op2f_lzh_decompress(data: *const u8, len: usize, out: *
     guard(|| {
         let data = unsafe { bytes_arg(data, len) }?;
         unsafe { put(out, Op2fBytes(op2_formats::lzh::decompress(data))) }
+    })
+}
+
+/// Like `op2f_lzh_decompress`, for data that isn't trusted: decoding stops once `max_len` bytes are out, and
+/// more than that is `OP2F_STATUS_INVALID_DATA` (a stream can expand about fifty-fold).
+///
+/// # Safety
+/// `data` is `len` readable bytes; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn op2f_lzh_decompress_limited(data: *const u8, len: usize, max_len: usize, out: *mut *mut Op2fBytes) -> Op2fStatus {
+    guard(|| {
+        let data = unsafe { bytes_arg(data, len) }?;
+        let unpacked = op2_formats::lzh::decompress_limited(data, max_len.saturating_add(1));
+        if unpacked.len() > max_len {
+            return Err(fail(Op2fStatus::InvalidData, format!("the LZH data unpacks to more than {max_len} bytes")));
+        }
+        unsafe { put(out, Op2fBytes(unpacked)) }
     })
 }

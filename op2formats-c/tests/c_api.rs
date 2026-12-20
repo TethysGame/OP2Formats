@@ -156,3 +156,62 @@ fn sprites_draw_images_and_frames() {
     assert_eq!(unsafe { op2f_sprites_hit(sprites, anim, 0, 0, 0, &mut hit) }, Op2fStatus::Ok);
     unsafe { (op2f_sprites_free(sprites), op2f_game_free(game)) };
 }
+
+/// A one-entry `.vol` whose entry is marked LZH and holds `stream`.
+fn lzh_vol(stream: &[u8]) -> Vec<u8> {
+    let name = b"z.bin\0\0\0";
+    let header_len = 8 + 8 + (4 + name.len()) + 8 + 14;
+    let mut v = b"VOL ".to_vec();
+    v.extend((header_len as u32 | 0x8000_0000).to_le_bytes());
+    v.extend(b"volh");
+    v.extend(0x8000_0000u32.to_le_bytes());
+    v.extend(b"vols");
+    v.extend(((4 + name.len()) as u32 | 0x8000_0000).to_le_bytes());
+    v.extend(6u32.to_le_bytes());
+    v.extend(name);
+    v.extend(b"voli");
+    v.extend((14u32 | 0x8000_0000).to_le_bytes());
+    v.extend(0u32.to_le_bytes());
+    v.extend(((8 + header_len) as u32).to_le_bytes());
+    v.extend((stream.len() as u32).to_le_bytes());
+    v.extend(0x103u16.to_le_bytes());
+    v.extend(b"VBLK");
+    v.extend((stream.len() as u32 | 0x8000_0000).to_le_bytes());
+    v.extend(stream);
+    v
+}
+
+#[test]
+fn lzh_reads_can_be_capped() {
+    // Zero bits decode to a literal each, so a stream expands about eightfold.
+    let stream = [0u8; 1000];
+    let (mut full, mut limited) = (null_mut(), null_mut());
+    ok(unsafe { op2f_lzh_decompress(stream.as_ptr(), stream.len(), &mut full) });
+    let full = bytes(full);
+    assert!(full.len() > 4000, "{}", full.len());
+
+    ok(unsafe { op2f_lzh_decompress_limited(stream.as_ptr(), stream.len(), full.len(), &mut limited) });
+    assert_eq!(bytes(limited), full);
+    let mut refused = null_mut();
+    let status = unsafe { op2f_lzh_decompress_limited(stream.as_ptr(), stream.len(), full.len() - 1, &mut refused) };
+    assert_eq!(status, Op2fStatus::InvalidData);
+    assert!(refused.is_null());
+    assert!(last_error().contains("more than"), "{}", last_error());
+    assert_eq!(unsafe { op2f_lzh_decompress_limited(null(), 4, 10, &mut refused) }, Op2fStatus::NullArgument);
+
+    // The same through an archive's entry.
+    let archive = lzh_vol(&stream);
+    let mut vol = null_mut();
+    ok(unsafe { op2f_vol_parse(archive.as_ptr(), archive.len(), &mut vol) });
+    let mut read = null_mut();
+    ok(unsafe { op2f_vol_read(vol, 0, &mut read) });
+    assert_eq!(bytes(read), full);
+    ok(unsafe { op2f_vol_read_limited(vol, 0, full.len(), &mut read) });
+    assert_eq!(bytes(read), full);
+    let mut refused = null_mut();
+    assert_eq!(unsafe { op2f_vol_read_limited(vol, 0, full.len() - 1, &mut refused) }, Op2fStatus::InvalidData);
+    assert!(refused.is_null());
+    assert!(last_error().contains("z.bin"), "{}", last_error());
+    assert_eq!(unsafe { op2f_vol_read_limited(vol, 1, 10, &mut refused) }, Op2fStatus::OutOfRange);
+    unsafe { op2f_vol_free(vol) };
+}
