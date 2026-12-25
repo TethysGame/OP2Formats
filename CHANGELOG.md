@@ -6,6 +6,13 @@ the version is 0.x, a breaking change raises the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `files::FileSource` and `files::set_file_source`: the files a program holds itself, read wherever the crate takes a
+  path to read (`GameFiles::open`, `VolArchive::open`, `find_in_dir`, `install::check` and `opu_dir`, the readers'
+  `open`), for builds without a disk (wasm in a browser) and installs kept elsewhere. Without one, paths are read
+  from the disk as before. Writing and the installers stay on the disk.
+
 ## [0.7.0] - 2026-12-19
 
 An install's files held in memory (`GameFiles::from_memory`), for builds that can't read the install by path. Sizes

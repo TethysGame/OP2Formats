@@ -12,6 +12,7 @@ OP2Formats/
 ├── Cargo.toml              # The op2-formats crate, and the workspace (edition, license, iced-x86 it inherits)
 ├── src/                    # The readers and writers
 │   ├── game_files.rs   # GameFiles: finds any game file by name across loose files and .vol archives
+│   ├── files.rs        # Reading by path: the disk, or a program's own FileSource
 │   ├── install.rs      # Finding and checking an install (GOG, CD, Wine/Proton front ends; OPU version)
 │   ├── vol.rs, lzh.rs  # .vol archives and their LZH compression
 │   ├── map.rs          # .map: tiles, tileset slots, mappings, terrain types, tile groups; parse and write
@@ -88,6 +89,9 @@ Rust programs use op2-formats directly; everything else goes through the C inter
   then the game folder, then the `.vol` archives. `GameFiles::from_memory(files)` layers the same files held in
   memory (a browser or wasm build given the player's picked folder). Readers take a `GameFiles` (`read_map`,
   `Sprites::open`, `Rules::load`, ...) or plain bytes (`Map::parse`, `ArtFile::parse`, ...).
+- **Reading by path:** every read of a path goes through `files.rs`: the disk, or the `FileSource` a program set at
+  startup (`files::set_file_source`). `from_memory` holds one `GameFiles`' files; a source also answers what works on
+  folders (`install::check`, `opu_dir`, `find_in_dir`). Writers and the installer readers use `std::fs`.
 - **Tables from the exe:** `exe::Exe` reads PE sections; `GameExe::of(files)` reads and checks every table the game
   keeps in its code and data (unit art, armor values, sound and music names, build lists, cell types, cursors),
   decoding a few functions' stores with `iced-x86`. It is cached per game folder (`cache::FolderCache`). Nothing

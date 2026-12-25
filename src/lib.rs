@@ -6,6 +6,7 @@ pub mod avi;
 pub mod cache;
 pub mod cinepak;
 pub mod exe;
+pub mod files;
 pub mod fnv;
 mod game_files;
 #[cfg(feature = "inno")]
