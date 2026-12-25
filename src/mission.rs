@@ -159,7 +159,7 @@ impl MissionDll {
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
-        let data = std::fs::read(path).map_err(|source| Error::Io { path: path.display().to_string(), source })?;
+        let data = crate::files::read(path).map_err(|source| Error::Io { path: path.display().to_string(), source })?;
         Self::parse(&data)
     }
 

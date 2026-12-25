@@ -4,11 +4,10 @@
 //! Lookups are case-insensitive, matching Windows. [`GameFiles::from_memory`] layers files held in memory the same way.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Error, VolArchive};
+use crate::{Error, VolArchive, files};
 
 /// Where a resolved file came from.
 #[derive(Debug, Clone)]
@@ -191,8 +190,8 @@ impl GameFiles {
     pub fn read(&self, name: &str) -> Result<(Vec<u8>, Source), Error> {
         let as_path = Path::new(name);
         match &self.memory {
-            None if as_path.components().count() > 1 && as_path.is_file() => {
-                let data = fs::read(as_path).map_err(|source| io_err(as_path, source))?;
+            None if as_path.components().count() > 1 && files::is_file(as_path) => {
+                let data = files::read(as_path).map_err(|source| io_err(as_path, source))?;
                 return Ok((data, Source::Loose(as_path.to_path_buf())));
             }
             Some(_) => {
@@ -223,7 +222,7 @@ impl GameFiles {
     pub fn read_loose(&self, name: &str) -> Result<(Vec<u8>, PathBuf), Error> {
         let path = self.loose_path(name).ok_or_else(|| Error::NotFound(name.to_string()))?;
         let data = match &self.memory {
-            None => fs::read(&path).map_err(|source| io_err(&path, source))?,
+            None => files::read(&path).map_err(|source| io_err(&path, source))?,
             Some(_) => self.memory_file(&path).ok_or_else(|| Error::NotFound(name.to_string()))?.to_vec(),
         };
         Ok((data, path))
@@ -302,11 +301,11 @@ fn folder_ci<'a>(paths: impl Iterator<Item = &'a Vec<String>>, parent: &[String]
 /// The file `name` in `dir` itself (not OPU's overrides), matched case-insensitively as Windows would: installs mix
 /// cases (`OP2Shell.dll`, `op2shres.dll`, `e01.dll`) and a case-sensitive filesystem keeps them.
 pub fn find_in_dir(dir: &Path, name: &str) -> Result<PathBuf, Error> {
-    let entries = fs::read_dir(dir).map_err(|source| io_err(dir, source))?;
+    let entries = files::list(dir).map_err(|source| io_err(dir, source))?;
     entries
-        .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
-        .map(|e| e.path())
+        .into_iter()
+        .map(|(path, _)| path)
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))
         .ok_or_else(|| Error::Invalid(format!("{name} not found in {}", dir.display())))
 }
 
@@ -323,22 +322,9 @@ fn index_dir(top: &Path, dir: &Path, k: usize, recursive: bool, out: &mut HashMa
     }
 }
 
-/// A folder's entries, sorted, each with whether it is a folder. The listing gives the type on most systems (no stat
-/// per file: indexing a game folder is part of every mission start); a link is followed.
+/// A folder's entries, sorted, each with whether it is a folder.
 fn read_dir_sorted(dir: &Path) -> Vec<(PathBuf, bool)> {
-    let mut paths: Vec<(PathBuf, bool)> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| {
-            let path = e.path();
-            let is_dir = match e.file_type() {
-                Ok(t) if !t.is_symlink() => t.is_dir(),
-                _ => path.is_dir(),
-            };
-            (path, is_dir)
-        })
-        .collect();
+    let mut paths = files::list(dir).unwrap_or_default();
     paths.sort();
     paths
 }
@@ -350,6 +336,7 @@ fn io_err(path: &Path, source: std::io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// OPU's `base` and `maps` are found in any case (an install copied from Windows onto a case-sensitive
     /// filesystem), and `base` still overrides `maps`, which overrides the game folder.

@@ -864,7 +864,7 @@ impl Placement {
     /// Reads a placement file (UTF-8 text).
     pub fn read(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path).map_err(|source| Error::Io { path: path.display().to_string(), source })?;
+        let bytes = crate::files::read(path).map_err(|source| Error::Io { path: path.display().to_string(), source })?;
         let text = String::from_utf8(bytes)
             .map_err(|_| Error::Invalid(format!("{} isn't UTF-8 text", path.display())))?;
         Ok(Self::parse(&text))

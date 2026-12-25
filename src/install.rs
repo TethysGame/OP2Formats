@@ -6,8 +6,9 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::files;
 
 /// GOG's product id for Outpost 2, used in its registry key, `goggame-<id>.info` and Heroic's library.
 pub const GOG_GAME_ID: &str = "1494370738";
@@ -162,8 +163,8 @@ fn check_with_opu(dir: &Path, opu_dir: Option<PathBuf>) -> Check {
     let opu = opu_dir.as_deref().and_then(opu_version_of);
     // op2-rs's copy of a CD build's exe updated by OPU (`exe::PATCHED_EXE`), which the game's tables are read from,
     // else the game folder's.
-    let patched = opu_dir.as_deref().and_then(|o| resolve_ci(o, Path::new(crate::exe::PATCHED_EXE))).filter(|p| p.is_file());
-    let exe = patched.as_ref().or(names.get("outpost2.exe")).and_then(|p| fs::read(p).ok());
+    let patched = opu_dir.as_deref().and_then(|o| resolve_ci(o, Path::new(crate::exe::PATCHED_EXE))).filter(|p| files::is_file(p));
+    let exe = patched.as_ref().or(names.get("outpost2.exe")).and_then(|p| files::read(p).ok());
     let exe_version = exe.as_deref().and_then(exe_file_version);
     let exe_matches_gog = exe.as_deref().map(|d| sha1_smol::Sha1::from(d).digest().to_string() == GOG_EXE_SHA1);
     let data_problem = exe.as_deref().and_then(exe_tables_problem).or_else(|| {
@@ -210,7 +211,7 @@ pub fn opu_dir(game: &Path) -> Option<PathBuf> {
 
 /// [`opu_dir`] with op2-rs's own OPU folder given.
 pub fn opu_dir_with(game: &Path, installed: Option<&Path>) -> Option<PathBuf> {
-    if let Some(own) = resolve_ci(game, Path::new("OPU")).filter(|p| p.is_dir()) {
+    if let Some(own) = resolve_ci(game, Path::new("OPU")).filter(|p| files::is_dir(p)) {
         return Some(own);
     }
     let installed = installed?;
@@ -221,8 +222,9 @@ pub fn opu_dir_with(game: &Path, installed: Option<&Path>) -> Option<PathBuf> {
 /// Lowercase file name -> path, for the files directly in `dir`.
 fn dir_index(dir: &Path) -> HashMap<String, PathBuf> {
     let mut out = HashMap::new();
-    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
-        out.entry(e.file_name().to_string_lossy().to_ascii_lowercase()).or_insert_with(|| e.path());
+    for (path, _) in files::list(dir).unwrap_or_default() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        out.entry(name).or_insert(path);
     }
     out
 }
@@ -231,15 +233,15 @@ fn dir_index(dir: &Path) -> HashMap<String, PathBuf> {
 /// it has OPU's files but no readable version, `None` when it isn't OPU (no `OPUPatch.dll`, nor the game folder's
 /// `op2ext.dll` beside it).
 pub fn opu_version_of(opu: &Path) -> Option<String> {
-    let files = dir_index(opu);
+    let names = dir_index(opu);
     let loader = opu.parent().is_some_and(|game| dir_index(game).contains_key("op2ext.dll"));
-    if !files.contains_key("opupatch.dll") && !loader {
+    if !names.contains_key("opupatch.dll") && !loader {
         return None;
     }
     let version = ["changes.md", "readme.md"]
         .iter()
-        .filter_map(|n| files.get(*n))
-        .filter_map(|p| fs::read_to_string(p).ok())
+        .filter_map(|n| names.get(*n))
+        .filter_map(|p| files::read_to_string(p).ok())
         .find_map(|text| first_version(&text))
         .unwrap_or_default();
     Some(version)
@@ -474,13 +476,13 @@ fn wine_prefixes(env: &Env) -> Vec<(PathBuf, String)> {
 }
 
 fn is_prefix(dir: &Path) -> bool {
-    dir.join("drive_c").is_dir()
+    files::is_dir(&dir.join("drive_c"))
 }
 
 /// Subfolders of `dir`, sorted (none if it isn't readable).
 fn read_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> =
-        fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        files::list(dir).unwrap_or_default().into_iter().filter(|(_, is_dir)| *is_dir).map(|(p, _)| p).collect();
     v.sort();
     v
 }
@@ -489,7 +491,7 @@ fn read_dirs(dir: &Path) -> Vec<PathBuf> {
 /// the default folders.
 fn prefix_candidates(prefix: &Path, why: &str) -> Vec<Candidate> {
     let mut out = Vec::new();
-    if let Ok(reg) = fs::read(prefix.join("system.reg")) {
+    if let Ok(reg) = files::read(&prefix.join("system.reg")) {
         for win in registry_paths_in_reg_file(&String::from_utf8_lossy(&reg)) {
             if let Some(dir) = wine_path(prefix, &win) {
                 out.push(Candidate { dir, origin: format!("registry of {why}") });
@@ -580,7 +582,7 @@ fn heroic_install_paths(env: &Env) -> Vec<PathBuf> {
         files.push(h.join(".var/app/com.heroicgameslauncher.hgl/config/heroic/gog_store/installed.json"));
     }
     files.dedup();
-    files.iter().filter_map(|f| fs::read_to_string(f).ok()).flat_map(|t| json_string_values(&t, "install_path")).map(PathBuf::from).collect()
+    files.iter().filter_map(|f| files::read_to_string(f).ok()).flat_map(|t| json_string_values(&t, "install_path")).map(PathBuf::from).collect()
 }
 
 /// Every string value of `key` in a JSON text (a light scan: Heroic's file is a flat list of objects).
@@ -633,8 +635,8 @@ fn lutris_paths(env: &Env) -> Vec<(PathBuf, &'static str)> {
     dirs.dedup();
     let mut out = Vec::new();
     for d in dirs {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            let Ok(text) = fs::read_to_string(e.path()) else { continue };
+        for (path, _) in files::list(&d).unwrap_or_default() {
+            let Ok(text) = files::read_to_string(&path) else { continue };
             if !text.to_ascii_lowercase().contains("outpost") {
                 continue;
             }
@@ -661,29 +663,30 @@ pub fn resolve_ci(base: &Path, rel: &Path) -> Option<PathBuf> {
     for comp in rel.components() {
         let name = comp.as_os_str();
         let exact = cur.join(name);
-        if exact.exists() {
+        if files::exists(&exact) {
             cur = exact;
             continue;
         }
         let want = name.to_string_lossy().to_lowercase();
-        cur = fs::read_dir(&cur).ok()?.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == want)?.path();
+        let same = |p: &PathBuf| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want);
+        cur = files::list(&cur).ok()?.into_iter().map(|(p, _)| p).find(same)?;
     }
     Some(cur)
 }
 
 /// Finds the folder on disk for a candidate, allowing case differences below the first existing ancestor.
 fn locate(dir: &Path) -> Option<PathBuf> {
-    if dir.is_dir() {
+    if files::is_dir(dir) {
         return Some(dir.to_path_buf());
     }
     let mut base = dir;
     let mut rel = Vec::new();
-    while !base.is_dir() {
+    while !files::is_dir(base) {
         rel.push(base.file_name()?);
         base = base.parent()?;
     }
     let rel: PathBuf = rel.iter().rev().collect();
-    resolve_ci(base, &rel).filter(|p| p.is_dir())
+    resolve_ci(base, &rel).filter(|p| files::is_dir(p))
 }
 
 /// The result of looking through the known locations.
@@ -794,7 +797,7 @@ pub fn resolve(cli: Option<PathBuf>, saved: Option<PathBuf>) -> Resolved {
     if let Some(d) = crate::source_tree_game_dir() {
         return Resolved::Dir { check: check(&d), origin: Origin::SourceTree };
     }
-    if let Some(d) = saved.filter(|d| d.is_dir()) {
+    if let Some(d) = saved.filter(|d| files::is_dir(d)) {
         return Resolved::Dir { check: check(&d), origin: Origin::Settings };
     }
     let s = search(&Env::current());
@@ -880,6 +883,7 @@ pub fn use_for_tool(cli: Option<PathBuf>, saved: Option<PathBuf>) -> Result<Path
 #[cfg(feature = "inno")]
 pub fn extract_installer(installer: &Path, target: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<Check, crate::Error> {
     use crate::Error;
+    use std::fs;
     let io = |p: &Path, e: std::io::Error| Error::Io { path: p.display().to_string(), source: e };
     let inst = crate::inno::Installer::open(installer)?;
     if !inst.app_name.to_ascii_lowercase().starts_with("outpost 2") {
@@ -1062,6 +1066,7 @@ mod win_registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// A scratch folder that is removed when dropped.
     struct Tmp(PathBuf);
