@@ -18,9 +18,13 @@ impl FileSource for Memory {
         let data = self.0.get(path).ok_or(io::ErrorKind::NotFound)?;
         Ok(Box::new(Cursor::new(data.clone())))
     }
-    fn list(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
-        let below = self.0.keys().filter_map(|p| p.strip_prefix(path).ok()?.components().next());
-        let mut found: Vec<PathBuf> = below.map(|name| path.join(name)).collect();
+    fn list(&self, path: &Path) -> io::Result<Vec<(PathBuf, FileKind)>> {
+        let below = self.0.keys().filter_map(|p| {
+            let mut names = p.strip_prefix(path).ok()?.components();
+            let entry = path.join(names.next()?);
+            Some((entry, if names.next().is_some() { FileKind::Folder } else { FileKind::File }))
+        });
+        let mut found: Vec<_> = below.collect();
         found.dedup();
         if found.is_empty() { Err(io::ErrorKind::NotFound.into()) } else { Ok(found) }
     }
