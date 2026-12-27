@@ -71,7 +71,7 @@ impl VolArchive {
     /// Reads only the archive's index from `path`; entries are read from the file when asked for.
     pub fn open(path: &Path) -> Result<Self, Error> {
         let io = |source| Error::Io { path: path.display().to_string(), source };
-        let mut f = std::fs::File::open(path).map_err(io)?;
+        let mut f = crate::files::open(path).map_err(io)?;
         let mut head = [0u8; 8];
         f.read_exact(&mut head).map_err(io)?;
         // "VOL " and the length of the header sections (volh, vols, voli) that follow.
@@ -151,7 +151,7 @@ impl VolArchive {
             }
             Storage::File(path) => {
                 let io = |source| Error::Io { path: path.display().to_string(), source };
-                let mut f = std::fs::File::open(path).map_err(io)?;
+                let mut f = crate::files::open(path).map_err(io)?;
                 f.seek(SeekFrom::Start(entry.block_offset as u64)).map_err(io)?;
                 let mut head = [0u8; 8];
                 f.read_exact(&mut head).map_err(io)?;
@@ -161,7 +161,8 @@ impl VolArchive {
                 })?;
                 let len = (u32::from_le_bytes(head[4..8].try_into().expect("4 bytes")) & LENGTH_MASK) as usize;
                 // Reserve no more than the file still holds: a damaged length must not claim gigabytes up front.
-                let left = f.metadata().map_err(io)?.len().saturating_sub(entry.block_offset as u64 + 8);
+                let left = f.seek(SeekFrom::End(0)).map_err(io)?.saturating_sub(entry.block_offset as u64 + 8);
+                f.seek(SeekFrom::Start(entry.block_offset as u64 + 8)).map_err(io)?;
                 let mut data = Vec::with_capacity(len.min(usize::try_from(left).unwrap_or(usize::MAX)));
                 f.take(len as u64).read_to_end(&mut data).map_err(io)?;
                 if data.len() < len {
