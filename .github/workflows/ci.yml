@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # Other branches are tested by their pull request; building their pushes too would run everything twice.
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
 
 jobs:
