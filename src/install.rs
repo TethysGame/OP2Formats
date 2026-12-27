@@ -904,7 +904,7 @@ pub fn extract_installer(installer: &Path, target: &Path, progress: &mut dyn FnM
         let _ = fs::remove_dir_all(&partial);
         return Err(e);
     }
-    let chk = check(&partial);
+    let chk = check_on_disk(&partial);
     if !chk.ok() {
         let _ = fs::remove_dir_all(&partial);
         return Err(Error::Invalid(format!("the installer didn't contain {}", chk.missing.join(", "))));
@@ -913,7 +913,13 @@ pub fn extract_installer(installer: &Path, target: &Path, progress: &mut dyn FnM
         fs::remove_dir_all(target).map_err(|e| io(target, e))?;
     }
     fs::rename(&partial, target).map_err(|e| io(target, e))?;
-    Ok(check(target))
+    Ok(check_on_disk(target))
+}
+
+/// [`check`] of a folder just written to the disk, whatever the program's [`files::FileSource`] holds.
+#[cfg(feature = "inno")]
+fn check_on_disk(dir: &Path) -> Check {
+    files::on_disk(|| check(dir))
 }
 
 /// The text shown when there's no usable install: what op2-rs needs, where to buy the game, how to point op2-rs at
@@ -1099,6 +1105,18 @@ mod tests {
 
     fn env(home: &Path, os: Os) -> Env {
         Env { os, home: Some(home.to_path_buf()), data_local: Some(home.join("data")), ..Env::default() }
+    }
+
+    /// An extracted installer is checked on the disk it was written to, whatever source the program set.
+    #[cfg(feature = "inno")]
+    #[test]
+    fn an_extracted_install_is_checked_on_the_disk() {
+        let t = Tmp::new("check-disk");
+        fake_install(&t.0, true);
+        files::reading_from(Some(&files::NoFiles), || {
+            assert!(!check(&t.0).ok(), "the source has no files");
+            assert!(check_on_disk(&t.0).ok());
+        });
     }
 
     #[test]

@@ -840,7 +840,7 @@ impl SliceReader {
             format!("{stem}-{}{minor}.bin", slice / self.slices_per_disk + 1)
         };
         let dir = self.exe.parent().unwrap_or(Path::new("."));
-        if let Ok(p) = crate::find_in_dir(dir, &name) {
+        if let Ok(p) = crate::files::on_disk(|| crate::find_in_dir(dir, &name)) {
             return Ok(p);
         }
         Err(Error::Invalid(format!(
@@ -1552,6 +1552,18 @@ mod tests {
         inst.targets[i].md5.as_mut().unwrap()[0] ^= 1;
         let err = inst.extract(&dir.join("out2"), &mut |_, _| {}).unwrap_err().to_string();
         assert!(err.contains("checksum mismatch"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An installer's `-N.bin` parts are found beside it on the disk, whatever source the program set.
+    #[test]
+    fn parts_are_found_on_the_disk() {
+        let dir = std::env::temp_dir().join(format!("op2-inno-parts-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Setup_X-1.BIN"), b"").unwrap();
+        let parts = SliceReader { exe: dir.join("setup_x.exe"), embedded_at: 0, slices_per_disk: 1, file: None };
+        let found = crate::files::reading_from(Some(&crate::files::NoFiles), || parts.slice_path(0));
+        assert_eq!(found.unwrap(), dir.join("Setup_X-1.BIN"));
         let _ = fs::remove_dir_all(&dir);
     }
 

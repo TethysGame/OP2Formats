@@ -2,8 +2,10 @@
 //! none to read (a browser page, whose files are in memory) or the files are elsewhere (an archive, a test's).
 //!
 //! Only reading by path goes through it. What the crate writes (a map's `save`, an extracted installer) and the
-//! installers it unpacks are always on the disk; every writer also gives its bytes or text.
+//! installers it unpacks are always on the disk, with what installing looks up there; every writer also gives its
+//! bytes or text.
 
+use std::cell::Cell;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -38,7 +40,36 @@ pub fn set_file_source(source: &'static dyn FileSource) {
     *SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(source);
 }
 
+thread_local! {
+    /// What this thread reads from instead of [`SOURCE`], inside [`reading_from`] (`Some(None)`: the disk).
+    static OVERRIDE: Cell<Option<Option<&'static dyn FileSource>>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with this thread's paths read from `source` (`None`: the disk), whatever the process's source is.
+#[cfg(any(test, feature = "inno", feature = "opu"))]
+pub(crate) fn reading_from<T>(source: Option<&'static dyn FileSource>, f: impl FnOnce() -> T) -> T {
+    /// Puts the previous one back, after a panic too.
+    struct Restore(Option<Option<&'static dyn FileSource>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OVERRIDE.set(self.0);
+        }
+    }
+    let _restore = Restore(OVERRIDE.replace(Some(source)));
+    f()
+}
+
+/// Runs `f` with paths read from the disk: the installers write there, so what they look up must be there too. Not
+/// for code that calls back into the program (a progress callback), whose own reads would go to the disk as well.
+#[cfg(any(test, feature = "inno", feature = "opu"))]
+pub(crate) fn on_disk<T>(f: impl FnOnce() -> T) -> T {
+    reading_from(None, f)
+}
+
 fn source() -> Option<&'static dyn FileSource> {
+    if let Some(source) = OVERRIDE.get() {
+        return source;
+    }
     *SOURCE.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -93,4 +124,39 @@ pub(crate) fn is_dir(path: &Path) -> bool {
 
 pub(crate) fn exists(path: &Path) -> bool {
     source().map_or_else(|| path.exists(), |s| s.kind(path).is_some())
+}
+
+/// A source with no files, for the tests of what must not ask it.
+#[cfg(test)]
+pub(crate) struct NoFiles;
+
+#[cfg(test)]
+impl FileSource for NoFiles {
+    fn open(&self, _: &Path) -> io::Result<Box<dyn ReadSeek>> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+    fn list(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+    fn kind(&self, _: &Path) -> Option<FileKind> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_disk_reads_the_disk_and_then_the_source_again() {
+        let dir = std::env::temp_dir();
+        reading_from(Some(&NoFiles), || {
+            assert!(!is_dir(&dir));
+            assert!(on_disk(|| is_dir(&dir) && list(&dir).is_ok()));
+            assert!(!is_dir(&dir));
+            assert!(std::panic::catch_unwind(|| on_disk(|| panic!("in on_disk"))).is_err());
+            assert!(!is_dir(&dir), "put back after a panic");
+        });
+        assert!(is_dir(&dir));
+    }
 }

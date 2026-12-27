@@ -76,6 +76,7 @@ mod imp {
     use std::path::{Path, PathBuf};
 
     use super::{Installed, PACKAGE_SHA256, PACKAGE_SIZE, Stage, VERSION};
+    use crate::files::on_disk;
     use crate::{Error, VolArchive};
 
     /// OPU's `base/maps` folders and the game files each gets (OPU's Helper.dll `ExtractGameFiles` table).
@@ -143,18 +144,22 @@ mod imp {
     pub const GOG_TREE_SHA256: &str = "caaf0c9fc35b75084ede72f1e8c82f814ce498095e4797658b845567ed1a6514";
 
     /// The OPU folder of an install in `dir` (the folder itself or its `OPU` subfolder), if it has OPU's files.
+    /// Looked for on the disk, where [`install`] copies it from, not in a [`crate::files::FileSource`].
     pub fn find_opu_folder(dir: &Path) -> Option<PathBuf> {
         let has_patch = |d: &Path| crate::find_in_dir(d, "OPUPatch.dll").is_ok();
-        if has_patch(dir) {
-            return Some(dir.to_path_buf());
-        }
-        let sub = crate::install::resolve_ci(dir, Path::new("OPU"))?;
-        has_patch(&sub).then_some(sub)
+        on_disk(|| {
+            if has_patch(dir) {
+                return Some(dir.to_path_buf());
+            }
+            let sub = crate::install::resolve_ci(dir, Path::new("OPU"))?;
+            has_patch(&sub).then_some(sub)
+        })
     }
 
     /// Installs OPU from `package` (OPU 1.4.1's installer, or an installed OPU folder to copy) into `target`, using
     /// the game in `game` for the game files OPU's installer copies and patches. Goes to `<target>.partial` first and
-    /// replaces `target` only when complete.
+    /// replaces `target` only when complete. All three are on the disk, whatever
+    /// [`crate::files::set_file_source`] set.
     pub fn install(package: &Path, game: &Path, target: &Path, progress: &mut dyn FnMut(Stage, u64, u64)) -> Result<Installed, Error> {
         let io = |p: &Path, e: std::io::Error| Error::Io { path: p.display().to_string(), source: e };
         let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "OPU".into());
@@ -228,12 +233,7 @@ mod imp {
                 own.insert(rel.replace('\\', "/"), f);
             }
         }
-        let mut base = game_files(game)?;
-        // A CD copy's Outpost2.exe, brought up to date the way OPU's installer updates it in a CD game folder, as a
-        // copy in op2-rs's OPU tree (the player's game folder is never changed); GOG's needs nothing.
-        if let Some(exe) = patched_exe(game, &patches)? {
-            base.insert(PATCHED_EXE.to_string(), exe);
-        }
+        let base = from_game(game, &patches)?;
         let total = (base.len() + own.len()) as u64;
         let mut done = 0u64;
         let mut warnings = Vec::new();
@@ -257,6 +257,19 @@ mod imp {
             ));
         }
         Ok((done as usize, warnings))
+    }
+
+    /// What an install takes from the game folder on the disk, by path below OPU: [`game_files`] and [`patched_exe`].
+    fn from_game(game: &Path, patches: &HashMap<String, (String, Vec<u8>)>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        on_disk(|| {
+            let mut base = game_files(game)?;
+            // A CD copy's Outpost2.exe, brought up to date the way OPU's installer updates it in a CD game folder, as
+            // a copy in op2-rs's OPU tree (the player's game folder is never changed); GOG's needs nothing.
+            if let Some(exe) = patched_exe(game, patches)? {
+                base.insert(PATCHED_EXE.to_string(), exe);
+            }
+            Ok(base)
+        })
     }
 
     /// OPU's `ExtractGameFiles`: `(path below OPU, contents)` for each game file it copies into `OPU/base`, sorted.
@@ -453,7 +466,7 @@ mod imp {
             progress(Stage::Install, i as u64 + 1, total);
         }
         let mut warnings = Vec::new();
-        let version = crate::install::opu_version_of(&src).unwrap_or_default();
+        let version = on_disk(|| crate::install::opu_version_of(&src)).unwrap_or_default();
         if version != VERSION {
             warnings.push(format!("this OPU is version {version:?}; op2-rs is made for OPU {VERSION}"));
         }
@@ -681,6 +694,36 @@ mod imp {
             fs::write(&path, b"MZ").unwrap();
             assert!(read_package(&path).unwrap_err().to_string().contains("this file has 2"));
             let _ = fs::remove_file(&path);
+        }
+
+        /// With a program's own source set, an install still looks its files up on the disk it reads them from.
+        #[test]
+        fn installing_ignores_a_file_source() {
+            use crate::files::{NoFiles, reading_from};
+            let t = std::env::temp_dir().join(format!("op2-opu-source-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&t);
+            let game = t.join("game");
+            write(&game, "OPU/OPUPatch.dll", b"x").unwrap();
+            write(&game, "OPU/CHANGES.md", b"# Outpost 2 OPU Unofficial Update 1.4.1 Changes\n").unwrap();
+            write(&game, "sound.vol", &crate::vol::tests::build(&[("a.wav", b"sound")])).unwrap();
+            let (dll_folder, dlls) = MAP_FOLDERS[0];
+            write(&game, dlls[0], b"mission").unwrap();
+            reading_from(Some(&NoFiles), || {
+                // The callback is the program's: it still sees its own source.
+                let mut calls = 0;
+                let done = install(&game, &game, &t.join("OPU"), &mut |_, _, _| {
+                    calls += 1;
+                    assert!(crate::find_in_dir(&game, "sound.vol").is_err());
+                });
+                let done = done.unwrap();
+                assert_eq!((done.files, calls), (2, 2));
+                assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+            });
+            // What an install from OPU's installer takes from the game (the installer itself can't be made up here).
+            let files = reading_from(Some(&NoFiles), || from_game(&game, &HashMap::new())).unwrap();
+            let names: Vec<&str> = files.keys().map(String::as_str).collect();
+            assert_eq!(names, [&format!("base/maps/{dll_folder}/{}", dlls[0])[..], "base/sounds/a.wav"]);
+            let _ = fs::remove_dir_all(&t);
         }
 
         #[test]
