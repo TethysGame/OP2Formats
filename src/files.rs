@@ -20,14 +20,17 @@ pub enum FileKind {
     Folder,
 }
 
-/// Files by path, as a disk has them. Paths come as the caller of the crate gave them, joined with the names
-/// [`Self::list`] gave: a source needs no working folder, links or case-insensitive names (the readers look a name up
-/// in the folder's list when it isn't there as spelled).
+/// Files by path, as a disk has them. A path is one the caller of the crate gave, one [`Self::list`] gave, or either
+/// joined ([`Path::join`]) with a name the crate looks for (`OPU`, `base`, `drive_c`), which may not be there. On
+/// Windows a joined path can mix `/` and `\`: compare paths as [`Path`]s, not as text. A source needs no working
+/// folder, links or case-insensitive names (the readers look a name up in the folder's list when it isn't there as
+/// spelled).
 pub trait FileSource: Send + Sync {
     /// The file at `path`, from its start; `NotFound` if there is none.
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>>;
-    /// The files and folders directly in the folder `path`, in any order, each as `path` joined with its name.
-    fn list(&self, path: &Path) -> io::Result<Vec<PathBuf>>;
+    /// The files and folders directly in the folder `path`, in any order, each as `path` joined with its name, and
+    /// which of the two it is.
+    fn list(&self, path: &Path) -> io::Result<Vec<(PathBuf, FileKind)>>;
     /// What is at `path`, if anything.
     fn kind(&self, path: &Path) -> Option<FileKind>;
 }
@@ -95,13 +98,7 @@ pub(crate) fn read_to_string(path: &Path) -> io::Result<String> {
 /// most systems (no stat per file: indexing a game folder is part of every mission start); a link is followed.
 pub(crate) fn list(dir: &Path) -> io::Result<Vec<(PathBuf, bool)>> {
     if let Some(s) = source() {
-        return Ok(s.list(dir)?
-            .into_iter()
-            .map(|p| {
-                let is_dir = s.kind(&p) == Some(FileKind::Folder);
-                (p, is_dir)
-            })
-            .collect());
+        return Ok(s.list(dir)?.into_iter().map(|(p, kind)| (p, kind == FileKind::Folder)).collect());
     }
     let entries = std::fs::read_dir(dir)?.flatten().map(|e| {
         let path = e.path();
@@ -135,7 +132,7 @@ impl FileSource for NoFiles {
     fn open(&self, _: &Path) -> io::Result<Box<dyn ReadSeek>> {
         Err(io::ErrorKind::NotFound.into())
     }
-    fn list(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
+    fn list(&self, _: &Path) -> io::Result<Vec<(PathBuf, FileKind)>> {
         Err(io::ErrorKind::NotFound.into())
     }
     fn kind(&self, _: &Path) -> Option<FileKind> {
