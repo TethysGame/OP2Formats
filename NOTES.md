@@ -13,7 +13,9 @@ State and plan for OP2Formats. Keep it short and current.
   `source_tree` found at run time and `$OP2_RUNS_DIR`, so op2-rs works with the crate from crates.io; 0.5.0
   (2026-11-20, `v0.5.0`), OP2Lua placements (`placement`) and `Map::trailing`; 0.6.0
   (2026-11-20, `v0.6.0`), saved games (`saved_game`), stock and OPU 1.4.x; 0.7.0
-  (2026-12-19, `v0.7.0`), `GameFiles::from_memory`, bufke's LZH fix and size checks. The SVN copy follows each release.
+  (2026-12-19, `v0.7.0`), `GameFiles::from_memory`, bufke's LZH fix and size checks; 0.8.0
+  (2027-01-01, `v0.8.0`), bufke's `files::FileSource`, a program's own files read by path, the installers unpacked
+  without a disk, and capped `.vol` reads. The SVN copy follows each release.
 - **Layout.** The root `Cargo.toml` is the `op2-formats` crate and the workspace for `op2formats-c` (not published).
   The crate takes `edition`, `license` and `iced-x86` from the workspace, as it did in op2-rs; `cargo publish` fills
   them in. Features: `inno`, `opu`, `fetch-opu` (installers), `opm` and `mapjson` (the community's JSON formats).
@@ -37,7 +39,7 @@ State and plan for OP2Formats. Keep it short and current.
     (a community campaign's 64 × 128 map) rewrites byte for byte.
 - **Game tables.** op2-formats reads the unit art, armor values and other tables from the player's `Outpost2.exe` at
   runtime (`exe::GameExe`); nothing from the game is embedded.
-- **C interface** (`op2formats-c/`): 345 functions, 35 structs, one source file per area, header by cbindgen 0.29.4.
+- **C interface** (`op2formats-c/`): 347 functions, 35 structs, one source file per area, header by cbindgen 0.29.4.
   Checked on Windows with MSVC: the header compiles as C and C++ with `/W4 /WX`, every struct has the same size and
   alignment in C, C++ and Rust, the DLL exports every declared function. The OPU installer functions pass against
   OPU 1.4.1's official installer (`OP2_OPU_INSTALLER`); GOG's installer functions are untested against a real one.
@@ -52,7 +54,7 @@ State and plan for OP2Formats. Keep it short and current.
 
 ## Next steps
 
-1. **After 0.7.0**: OP2LuaEditor (Rust) uses `placement` from the crate. A note on op2-rs issue 33. Adding bufke as a crates.io owner is the user's call. A release sets
+1. **After 0.8.0**: OP2LuaEditor (Rust) uses `placement` from the crate. A note on op2-rs issue 33. Adding bufke as a crates.io owner is the user's call. A release sets
    the version in both `Cargo.toml`s, `CMakeLists.txt` and the two `find_package` examples, and moves
    `CHANGELOG.md`'s Unreleased entries under the new version.
 2. **C interface**: test the GOG installer functions with GOG's offline installer. Try MinGW

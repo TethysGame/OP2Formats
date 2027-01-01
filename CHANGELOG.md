@@ -6,21 +6,34 @@ the version is 0.x, a breaking change raises the minor version.
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
+Running without a disk, from bufke (pull requests 6, 9 and 10): a program's own files are read wherever the crate
+takes a path (`files::FileSource`), and GOG's and OPU's installers unpack in memory, without threads. Entries of
+archives that aren't trusted can be read with a size cap. No breaking changes since 0.7.0.
+
 ### Added
 
 - `files::FileSource` and `files::set_file_source`: the files a program holds itself, read wherever the crate takes a
   path to read (`GameFiles::open`, `VolArchive::open`, `find_in_dir`, `install::check` and `opu_dir`, the readers'
-  `open`), for builds without a disk (wasm in a browser) and installs kept elsewhere. Without one, paths are read
-  from the disk as before. Writing stays on the disk.
+  `open`), for builds without a disk (wasm in a browser) and installs kept elsewhere. A source has three methods:
+  `open` gives a file as any reader that can seek (`files::ReadSeek`), `list` a folder's entries, each with its
+  `files::FileKind` (file or folder), and `kind` what is at a path. Set it once at startup; it holds for the whole
+  process. Without one, paths are read from the disk as before. Writing stays on the disk, and so does installing
+  there (`inno::Installer::open` and `extract`, `opu::install`), with everything it looks up.
+- The installers without a disk or threads: `inno::Installer::open_from_source` reads GOG's installer through the
+  `FileSource`, `inno::Installer::unpack` gives the files picked by name piece by piece, and `opu::unpack` gives the
+  files `opu::install` writes.
+- `inno::Installer::missing_parts`: the `-N.bin` parts that aren't beside the installer.
 - `VolArchive::data_limited`: `data` with a cap on the bytes an entry may come to, for archives that aren't trusted
   (a mod's). An entry past the cap is `Error::Invalid`; an LZH entry is decoded only up to one byte past it, since a
   stream can expand about fifty-fold. `data` is unchanged.
 - C API: `op2f_vol_read_limited` and `op2f_lzh_decompress_limited`, the capped counterparts of `op2f_vol_read` and
   `op2f_lzh_decompress` (`OP2F_STATUS_INVALID_DATA` past the cap).
-- The installers without a disk or threads: `inno::Installer::open_from_source` reads GOG's installer through the
-  `FileSource`, `inno::Installer::unpack` gives the files picked by name piece by piece, and `opu::unpack` gives the
-  files `opu::install` writes.
-- `inno::Installer::missing_parts`: the `-N.bin` parts that aren't beside the installer.
+
+For programs that built against `main` before this release: `FileSource::list` now returns
+`Vec<(PathBuf, FileKind)>`, where it returned `Vec<PathBuf>` (pull request 7). 0.7.0 had no `FileSource`, so nothing
+changes for users of the published crate.
 
 ## [0.7.0] - 2026-12-19
 
@@ -199,7 +212,8 @@ of Outpost 2, as op2-rs had it at commit `69fb43ff`, with its full history. The 
   downloading it (feature `fetch-opu`).
 - Package metadata for crates.io (repository, description, `rust-version` 1.99).
 
-[Unreleased]: https://github.com/TethysGame/OP2Formats/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/TethysGame/OP2Formats/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/TethysGame/OP2Formats/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/TethysGame/OP2Formats/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/TethysGame/OP2Formats/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/TethysGame/OP2Formats/compare/v0.4.0...v0.5.0
