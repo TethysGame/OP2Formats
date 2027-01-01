@@ -182,6 +182,27 @@ impl VolArchive {
         }
     }
 
+    /// Like [`Self::data`], for archives that aren't trusted (a mod's): an entry whose contents come to more than
+    /// `max` bytes is refused with [`Error::Invalid`] instead of being unpacked in full. An LZH stream can expand
+    /// about fifty-fold, so the cap bounds the memory a small crafted entry can claim, and decoding stops one byte
+    /// past `max`, so the work is bounded too. Entries stored uncompressed are held to the same cap (their block is
+    /// read before it is checked). An LZH stream's final padding bits can decode a few bytes past the true size, so a
+    /// caller that knows the size should allow some slack over it and truncate afterwards.
+    pub fn data_limited(&self, entry: &VolEntry, max: usize) -> Result<Cow<'_, [u8]>, Error> {
+        let too_big = || Error::Invalid(format!("{} is more than {max} bytes", entry.name));
+        match entry.compression {
+            Compression::None => {
+                let data = self.stored(entry)?;
+                if data.len() > max { Err(too_big()) } else { Ok(data) }
+            }
+            Compression::Lzh => {
+                let data = crate::lzh::decompress_limited(&self.stored(entry)?, max.saturating_add(1));
+                if data.len() > max { Err(too_big()) } else { Ok(Cow::Owned(data)) }
+            }
+            other => Err(Error::Unsupported(format!("{} uses unsupported compression {other:?}", entry.name))),
+        }
+    }
+
     pub fn find(&self, name: &str) -> Option<&VolEntry> {
         self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
     }
@@ -245,6 +266,37 @@ pub(crate) mod tests {
             assert_eq!(&*vol.data(vol.find("b.map").unwrap()).unwrap(), b"map!");
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// An archive of one entry, `stream` marked as LZH-compressed.
+    fn lzh_archive(stream: &[u8]) -> Vec<u8> {
+        let mut bytes = build(&[("z.bin", stream)]);
+        let voli = bytes.windows(4).position(|w| w == b"voli").unwrap();
+        // The index entry: name offset, block offset and size (u32 each), then the compression code.
+        bytes[voli + 8 + 12..voli + 8 + 14].copy_from_slice(&0x103u16.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn data_limited_reads_within_the_cap_and_refuses_past_it() {
+        let stream = crate::lzh::tests::encode(&[b'Z' as u16; 5_000]);
+        let vol = VolArchive::parse(lzh_archive(&stream)).unwrap();
+        let entry = vol.find("z.bin").unwrap();
+        assert_eq!(entry.compression, Compression::Lzh);
+        let all = vol.data(entry).unwrap();
+        assert_eq!(all[..5_000], [b'Z'; 5_000]);
+        assert_eq!(vol.data_limited(entry, all.len()).unwrap(), all);
+        assert!(matches!(vol.data_limited(entry, 4_999), Err(Error::Invalid(_))));
+        assert!(matches!(vol.data_limited(entry, 0), Err(Error::Invalid(_))));
+        assert_eq!(vol.data_limited(entry, usize::MAX).unwrap(), all);
+    }
+
+    #[test]
+    fn data_limited_holds_stored_entries_to_the_cap() {
+        let vol = VolArchive::parse(sample()).unwrap();
+        let entry = vol.find("a.txt").unwrap();
+        assert_eq!(&*vol.data_limited(entry, 5).unwrap(), b"hello");
+        assert!(matches!(vol.data_limited(entry, 4), Err(Error::Invalid(_))));
     }
 
     #[test]

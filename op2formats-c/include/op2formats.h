@@ -2070,6 +2070,17 @@ enum Op2fStatus op2f_vol_find(const struct Op2fVol *vol, const char *name, size_
 // `vol` is a live handle; `out` writable.
 enum Op2fStatus op2f_vol_read(const struct Op2fVol *vol, size_t index, struct Op2fBytes **out);
 
+// Like `op2f_vol_read`, for archives that aren't trusted: an entry whose contents come to more than `max_len`
+// bytes is `OP2F_STATUS_INVALID_DATA` (the message says which entry) and nothing is decompressed past the cap.
+// LZH padding can decode a few bytes past the true size, so allow some slack over a known size and truncate.
+//
+// # Safety
+// `vol` is a live handle; `out` writable.
+enum Op2fStatus op2f_vol_read_limited(const struct Op2fVol *vol,
+                                      size_t index,
+                                      size_t max_len,
+                                      struct Op2fBytes **out);
+
 // # Safety
 // `vol` is a live handle; `out` writable.
 enum Op2fStatus op2f_vol_entry_info(const struct Op2fVol *vol,
@@ -2089,6 +2100,16 @@ enum Op2fStatus op2f_vol_read_stored(const struct Op2fVol *vol,
 // # Safety
 // `data` is `len` readable bytes; `out` writable.
 enum Op2fStatus op2f_lzh_decompress(const uint8_t *data, size_t len, struct Op2fBytes **out);
+
+// Like `op2f_lzh_decompress`, for data that isn't trusted: decoding stops once `max_len` bytes are out, and
+// more than that is `OP2F_STATUS_INVALID_DATA` (a stream can expand about fifty-fold).
+//
+// # Safety
+// `data` is `len` readable bytes; `out` writable.
+enum Op2fStatus op2f_lzh_decompress_limited(const uint8_t *data,
+                                            size_t len,
+                                            size_t max_len,
+                                            struct Op2fBytes **out);
 
 // Reads a mission DLL's description. A DLL that isn't a mission (no `DescBlock`, or without `LevelDesc`,
 // `MapName` or `TechtreeName`) is `OP2F_STATUS_INVALID_DATA`.

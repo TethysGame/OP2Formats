@@ -202,11 +202,11 @@ pub fn decompress_limited(data: &[u8], limit: usize) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Encodes literal `codes` with the decoder's own adaptive tree, as a compressor would.
-    fn encode(codes: &[u16]) -> Vec<u8> {
+    pub(crate) fn encode(codes: &[u16]) -> Vec<u8> {
         let mut tree = AdaptiveHuffmanTree::new(TERMINALS);
         let mut bits = Vec::new();
         for &code in codes {
