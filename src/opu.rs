@@ -22,6 +22,8 @@
 //!    a bsdiff control/diff/extra stream (Matthew Endsley's headerless variant) with every byte XORed with 0xAA. A
 //!    copy whose SHA-1 names a patch gets it, and the result must hash to the patch's new SHA-1.
 //!
+//! [`install`] works on the disk; [`unpack`] gives the same files one by one, for a program without one.
+//!
 //! Not done (op2-rs doesn't use them): the root `op2ext.dll`/`winmm.dll` loader, `OPU/outpost2.ini`, the CD-only steps
 //! (Sierra's update installers, localised files from a CD, music extraction) and the installer's backups.
 
@@ -171,7 +173,9 @@ mod imp {
         let result = if package.is_dir() {
             copy_folder(package, &partial, progress)
         } else {
-            read_package(package).and_then(|exe| install_package(&exe, game, &partial, progress))
+            let mut file = |rel: &str, data: Vec<u8>| write(&partial, rel, &data);
+            // What the game folder holds is looked up where it is read, on the disk.
+            read_package(package).and_then(|exe| unpack_with(&exe, |patches| on_disk(|| from_game(game, patches)), &mut file, progress))
         };
         let (files, warnings) = match result {
             Ok(r) => r,
@@ -212,8 +216,33 @@ mod imp {
         Ok(())
     }
 
-    /// The OPU tree from the installer and the game's files into `out`: (files written, warnings).
-    fn install_package(exe: &[u8], game: &Path, out: &Path, progress: &mut dyn FnMut(Stage, u64, u64)) -> Result<(usize, Vec<String>), Error> {
+    /// What [`unpack`] calls with a file's path below the OPU folder and its bytes.
+    pub type OnFile<'a> = &'a mut dyn FnMut(&str, Vec<u8>) -> Result<(), Error>;
+
+    /// What [`install`] writes, without a disk: gives `file` each file of the OPU folder (its path below that folder,
+    /// with `/` separators, and its bytes) from `exe`, the bytes of OPU's installer, and the game folder `game`, which
+    /// is read through the program's [`crate::files::FileSource`] (the disk when none is set). What `file` stops with
+    /// ends the install. A path given twice replaces the file given before. Returns the files given and what is worth
+    /// telling the player (the result still works).
+    pub fn unpack(
+        exe: &[u8],
+        game: &Path,
+        file: OnFile,
+        progress: &mut dyn FnMut(Stage, u64, u64),
+    ) -> Result<(usize, Vec<String>), Error> {
+        unpack_with(exe, |patches| from_game(game, patches), file, progress)
+    }
+
+    /// OPU's patches, by the SHA-1 of the file each applies to: (SHA-1 of the result, patch stream).
+    type Patches = HashMap<String, (String, Vec<u8>)>;
+
+    /// [`unpack`] with the game's files from `from_game`.
+    fn unpack_with(
+        exe: &[u8],
+        from_game: impl FnOnce(&Patches) -> Result<BTreeMap<String, Vec<u8>>, Error>,
+        file: OnFile,
+        progress: &mut dyn FnMut(Stage, u64, u64),
+    ) -> Result<(usize, Vec<String>), Error> {
         progress(Stage::Read, 0, 1);
         verify_package(exe)?;
         let nsis = crate::nsis::Nsis::parse(exe)?;
@@ -233,23 +262,30 @@ mod imp {
                 own.insert(rel.replace('\\', "/"), f);
             }
         }
-        let base = from_game(game, &patches)?;
+        let base = from_game(&patches)?;
         let total = (base.len() + own.len()) as u64;
         let mut done = 0u64;
         let mut warnings = Vec::new();
+        let mut tree = BTreeMap::new();
+        let mut give = |rel: String, data: Vec<u8>| -> Result<(), Error> {
+            let sha1 = sha1_smol::Sha1::from(&data).digest().to_string();
+            file(&rel, data)?;
+            tree.insert(rel, sha1);
+            Ok(())
+        };
         for (rel, data) in base {
             let data = patch(data, &patches).map_err(|e| Error::Invalid(format!("OPU/{rel}: {e}")))?;
-            write(out, &rel, &data)?;
+            give(rel, data)?;
             done += 1;
             progress(Stage::Install, done, total);
         }
         // Written after the game's copies, as OPU's installer does: its files win.
-        for (rel, f) in &own {
-            write(out, rel, &nsis.read(f)?)?;
+        for (rel, f) in own {
+            give(rel, nsis.read(f)?)?;
             done += 1;
             progress(Stage::Install, done, total);
         }
-        let digest = tree_digest(out)?;
+        let digest = digest_of(tree);
         if digest != GOG_TREE_SHA256 {
             warnings.push(format!(
                 "the installed OPU differs from what OPU's installer makes from GOG's Outpost 2 1.2 (tree {digest}); \
@@ -259,17 +295,20 @@ mod imp {
         Ok((done as usize, warnings))
     }
 
-    /// What an install takes from the game folder on the disk, by path below OPU: [`game_files`] and [`patched_exe`].
-    fn from_game(game: &Path, patches: &HashMap<String, (String, Vec<u8>)>) -> Result<BTreeMap<String, Vec<u8>>, Error> {
-        on_disk(|| {
-            let mut base = game_files(game)?;
-            // A CD copy's Outpost2.exe, brought up to date the way OPU's installer updates it in a CD game folder, as
-            // a copy in op2-rs's OPU tree (the player's game folder is never changed); GOG's needs nothing.
-            if let Some(exe) = patched_exe(game, patches)? {
-                base.insert(PATCHED_EXE.to_string(), exe);
-            }
-            Ok(base)
-        })
+    /// What an install takes from the game folder, by path below OPU: [`game_files`] and [`patched_exe`].
+    fn from_game(game: &Path, patches: &Patches) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+        let mut base = game_files(game)?;
+        // A CD copy's Outpost2.exe, brought up to date the way OPU's installer updates it in a CD game folder, as
+        // a copy in op2-rs's OPU tree (the player's game folder is never changed); GOG's needs nothing.
+        if let Some(exe) = patched_exe(game, patches)? {
+            base.insert(PATCHED_EXE.to_string(), exe);
+        }
+        Ok(base)
+    }
+
+    /// A game file, from the disk or the program's [`crate::files::FileSource`].
+    fn read(path: &Path) -> Result<Vec<u8>, Error> {
+        crate::files::read(path).map_err(|e| Error::Io { path: path.display().to_string(), source: e })
     }
 
     /// OPU's `ExtractGameFiles`: `(path below OPU, contents)` for each game file it copies into `OPU/base`, sorted.
@@ -311,7 +350,7 @@ mod imp {
         for (folder, names) in MAP_FOLDERS {
             for name in *names {
                 let Ok(path) = crate::find_in_dir(game, name) else { continue };
-                let data = fs::read(&path).map_err(|e| Error::Io { path: path.display().to_string(), source: e })?;
+                let data = read(&path)?;
                 out.retain(|k: &String, _| !k.eq_ignore_ascii_case(&format!("base/maps/{folder}/{name}")));
                 out.insert(format!("base/maps/{folder}/{name}"), data);
             }
@@ -325,9 +364,9 @@ mod imp {
 
     /// The game folder's Outpost2.exe with OPU's patch for it applied, if OPU has one (a CD build: OPU 1.4.1 brings
     /// the CD releases' builds to one file, `exe::OPU_CD_EXE_SHA1`; GOG's has none).
-    fn patched_exe(game: &Path, patches: &HashMap<String, (String, Vec<u8>)>) -> Result<Option<Vec<u8>>, Error> {
+    fn patched_exe(game: &Path, patches: &Patches) -> Result<Option<Vec<u8>>, Error> {
         let Ok(path) = crate::find_in_dir(game, "Outpost2.exe") else { return Ok(None) };
-        let data = fs::read(&path).map_err(|e| Error::Io { path: path.display().to_string(), source: e })?;
+        let data = read(&path)?;
         let sha = sha1_smol::Sha1::from(&data).digest().to_string();
         if !patches.contains_key(&sha) {
             return Ok(None);
@@ -335,8 +374,8 @@ mod imp {
         patch(data, patches).map(Some).map_err(|e| Error::Invalid(format!("Outpost2.exe: {e}")))
     }
 
-    /// OPU's patches, by the SHA-1 of the file each applies to: (SHA-1 of the result, patch stream).
-    fn patches(helper: &[u8]) -> Result<HashMap<String, (String, Vec<u8>)>, Error> {
+    /// The patches `Helper.dll` carries.
+    fn patches(helper: &[u8]) -> Result<Patches, Error> {
         let mut out = HashMap::new();
         for (name, data) in zip_entries(helper)? {
             let Some((from, to)) = name.strip_suffix(".dat").and_then(|n| n.split_once('_')) else { continue };
@@ -351,7 +390,7 @@ mod imp {
     }
 
     /// `data` with OPU's patch for it applied, if it has one; the result must hash to what the patch's name says.
-    fn patch(data: Vec<u8>, patches: &HashMap<String, (String, Vec<u8>)>) -> Result<Vec<u8>, Error> {
+    fn patch(data: Vec<u8>, patches: &Patches) -> Result<Vec<u8>, Error> {
         let sha = sha1_smol::Sha1::from(&data).digest().to_string();
         let Some((to, stream)) = patches.get(&sha) else { return Ok(data) };
         let new = bspatch(&data, stream)?;
@@ -496,13 +535,21 @@ mod imp {
     pub fn tree_digest(dir: &Path) -> Result<String, Error> {
         let mut files = Vec::new();
         list_files(dir, "", &mut files)?;
-        files.sort();
-        let mut h = crate::sha256::Sha256::new();
+        let mut tree = BTreeMap::new();
         for rel in files {
             let data = fs::read(dir.join(&rel)).map_err(|e| Error::Io { path: rel.clone(), source: e })?;
-            h.update(format!("{rel}\t{}\n", sha1_smol::Sha1::from(&data).digest()).as_bytes());
+            tree.insert(rel, sha1_smol::Sha1::from(&data).digest().to_string());
         }
-        Ok(h.hex())
+        Ok(digest_of(tree))
+    }
+
+    /// [`tree_digest`] from each file's SHA-1.
+    fn digest_of(tree: BTreeMap<String, String>) -> String {
+        let mut h = crate::sha256::Sha256::new();
+        for (rel, sha1) in tree {
+            h.update(format!("{rel}\t{sha1}\n").as_bytes());
+        }
+        h.hex()
     }
 
     fn write(root: &Path, rel: &str, data: &[u8]) -> Result<(), Error> {
@@ -719,10 +766,12 @@ mod imp {
                 assert_eq!((done.files, calls), (2, 2));
                 assert!(done.warnings.is_empty(), "{:?}", done.warnings);
             });
-            // What an install from OPU's installer takes from the game (the installer itself can't be made up here).
-            let files = reading_from(Some(&NoFiles), || from_game(&game, &HashMap::new())).unwrap();
-            let names: Vec<&str> = files.keys().map(String::as_str).collect();
-            assert_eq!(names, [&format!("base/maps/{dll_folder}/{}", dlls[0])[..], "base/sounds/a.wav"]);
+            // What unpacking OPU's installer takes from the game (the installer itself can't be made up here) is what
+            // the source has: a folder on the disk isn't there for a program with a source of its own.
+            let names = || from_game(&game, &HashMap::new()).unwrap().into_keys().collect::<Vec<_>>();
+            assert_eq!(names(), [format!("base/maps/{dll_folder}/{}", dlls[0]), "base/sounds/a.wav".into()]);
+            assert!(reading_from(Some(&NoFiles), names).is_empty());
+            assert_eq!(reading_from(Some(&NoFiles), || on_disk(names)), names());
             let _ = fs::remove_dir_all(&t);
         }
 

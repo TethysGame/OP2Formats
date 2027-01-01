@@ -68,6 +68,17 @@ fn opu_installer_installs_what_opus_own_installer_does() {
     }
     assert_eq!(op2_formats::install::opu_version_of(&target).as_deref(), Some(opu::VERSION));
 
+    // Given one by one instead: the same files.
+    let mut given = BTreeMap::new();
+    let mut file = |rel: &str, data: Vec<u8>| {
+        given.insert(rel.to_string(), sha1_smol::Sha1::from(&data).digest().to_string());
+        Ok(())
+    };
+    let (files, warnings) = opu::unpack(&fs::read(&pkg).unwrap(), &game, &mut file, &mut |_, _, _| {}).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(files, installed.files);
+    assert_eq!(given, ours);
+
     // The game's own OPU, made by OPU's installer: every file of ours is there, byte for byte, and every OPU file
     // there is ours (what the game, the player and the harness made there aside).
     let Some(theirs_dir) = opu::find_opu_folder(&game) else {
