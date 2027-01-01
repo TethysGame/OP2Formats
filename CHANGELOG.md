@@ -12,6 +12,11 @@ the version is 0.x, a breaking change raises the minor version.
   path to read (`GameFiles::open`, `VolArchive::open`, `find_in_dir`, `install::check` and `opu_dir`, the readers'
   `open`), for builds without a disk (wasm in a browser) and installs kept elsewhere. Without one, paths are read
   from the disk as before. Writing stays on the disk.
+- `VolArchive::data_limited`: `data` with a cap on the bytes an entry may come to, for archives that aren't trusted
+  (a mod's). An entry past the cap is `Error::Invalid`; an LZH entry is decoded only up to one byte past it, since a
+  stream can expand about fifty-fold. `data` is unchanged.
+- C API: `op2f_vol_read_limited` and `op2f_lzh_decompress_limited`, the capped counterparts of `op2f_vol_read` and
+  `op2f_lzh_decompress` (`OP2F_STATUS_INVALID_DATA` past the cap).
 - The installers without a disk or threads: `inno::Installer::open_from_source` reads GOG's installer through the
   `FileSource`, `inno::Installer::unpack` gives the files picked by name piece by piece, and `opu::unpack` gives the
   files `opu::install` writes.
