@@ -1,9 +1,10 @@
 //! Where the readers find files they are given by path: the disk, or a program's own [`FileSource`] where there is
 //! none to read (a browser page, whose files are in memory) or the files are elsewhere (an archive, a test's).
 //!
-//! Only reading by path goes through it. What the crate writes (a map's `save`, an extracted installer) and the
-//! installers it unpacks are always on the disk, with what installing looks up there; every writer also gives its
-//! bytes or text.
+//! Only reading by path goes through it. What the crate writes (a map's `save`, an extracted installer) goes to the
+//! disk, and what installs there (`inno::Installer::extract` of one opened by `open`, `opu::install`) also reads
+//! there; every writer also gives its bytes or text, and the installers their files (`inno::Installer::unpack`,
+//! `opu::unpack`).
 
 use std::cell::Cell;
 use std::io::{self, Read, Seek};

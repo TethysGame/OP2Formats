@@ -1,6 +1,7 @@
 //! Extracting the game folder from GOG's offline installer (`setup_outpost_2_*.exe`, plus any `-N.bin` parts next to
 //! it), an Inno Setup installer, so a player who only kept the download can play without running it under Wine.
-//! Only files the player points at are read; nothing is downloaded (docs/legal.md rule 1).
+//! Only files the player points at are read; nothing is downloaded (docs/legal.md rule 1). [`Installer::extract`]
+//! writes the game to the disk; [`Installer::unpack`] gives its files in memory, for a program without one.
 //!
 //! Supports the Unicode installers of Inno Setup 5.5.0 to 6.3 (GOG's Outpost 2 installer says "5.6.2", a GOG build
 //! between 5.6.1 and 6.0). The layout follows Inno Setup's own `Struct.pas` and innoextract's notes on how it
@@ -8,7 +9,7 @@
 //! installers aren't supported: innoextract handles those (docs/game-data.md).
 //!
 //! GOG's current installers ("GOG Galaxy" builds, e.g. `setup_outpost_2_1.2_(37379).exe`) don't install the game
-//! with plain `{app}` entries. Each game file is cut into parts of up to 10 MiB, each part zlib-compressed on its own
+//! with plain `{app}` entries. Each game file is cut into parts of about 10 MiB, each part zlib-compressed on its own
 //! and stored as an Inno file entry with a `{tmp}\xx\yy\<md5>` destination; the installer's Pascal code reassembles
 //! them, driven by strings in the entries' `BeforeInstall`/`AfterInstall`/`Check` parameters:
 //!
@@ -23,14 +24,15 @@
 //! MD5, and the stored size equals the Inno data entry's size. Galaxy files are checked three ways: the Inno SHA-1
 //! of the stored data, the MD5 of each inflated part, and the MD5 of the whole file.
 
-use std::collections::HashMap;
-use std::fs::{self, File};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::Error;
+use crate::files::{self, ReadSeek};
 use crate::md5::Md5;
 
 const fn ver(a: u32, b: u32, c: u32, d: u32) -> u32 {
@@ -105,6 +107,8 @@ struct DataEntry {
 #[derive(Debug)]
 pub struct Installer {
     path: PathBuf,
+    /// Read from the disk, not the program's [`files::FileSource`].
+    on_disk: bool,
     /// The installer's data version line, e.g. "Inno Setup Setup Data (5.6.2) (u)".
     pub version_text: String,
     /// The product it installs ("Outpost 2" for GOG's).
@@ -113,23 +117,37 @@ pub struct Installer {
     slices_per_disk: u32,
     /// Where the file data starts in the .exe, or 0 when it's in `-N.bin` parts.
     data_offset: u32,
+    /// The last `-N.bin` part the file data reaches, counted from 0.
+    last_slice: u32,
     data: Vec<DataEntry>,
     /// What gets installed below `{app}`, in the installer's order.
     targets: Vec<Target>,
 }
 
-/// What [`Installer::extract`] wrote.
+/// What [`Installer::extract`] wrote or [`Installer::unpack`] gave.
 #[derive(Debug, Default)]
 pub struct Extracted {
     pub files: usize,
     pub bytes: u64,
 }
 
+/// What [`Installer::unpack`] calls with a file's path, its next bytes and whether they are its last.
+pub type OnPiece<'a> = &'a mut dyn FnMut(&Path, Vec<u8>, bool) -> Result<(), Error>;
+
 impl Installer {
-    /// Reads the installer's header. Errors say what's wrong in words a player can act on.
+    /// Reads the installer's header from the disk. Errors say what's wrong in words a player can act on.
     pub fn open(path: &Path) -> Result<Installer, Error> {
-        let mut f = File::open(path).map_err(|e| io_err(path, e))?;
-        let len = f.metadata().map_err(|e| io_err(path, e))?.len();
+        Self::open_at(path, true)
+    }
+
+    /// [`open`](Self::open) for an installer, and its `-N.bin` parts, in the program's own
+    /// [`FileSource`](files::FileSource) (the disk when none is set).
+    pub fn open_from_source(path: &Path) -> Result<Installer, Error> {
+        Self::open_at(path, false)
+    }
+
+    fn open_at(path: &Path, on_disk: bool) -> Result<Installer, Error> {
+        let (mut f, len) = open_file(path, on_disk)?;
         // The setup loader with its resources is a small PE image at the start; the payload follows it.
         let mut head = Vec::new();
         (&mut f).take(len.min(16 << 20)).read_to_end(&mut head).map_err(|e| io_err(path, e))?;
@@ -161,6 +179,7 @@ impl Installer {
         let secondary = read_block(&mut r).map_err(|e| e.context("reading the installer's file table"))?;
         let mut inst = parse_headers(&primary, &secondary, version)?;
         inst.path = path.to_path_buf();
+        inst.on_disk = on_disk;
         inst.version_text = version_text;
         inst.data_offset = data_offset;
         Ok(inst)
@@ -176,60 +195,35 @@ impl Installer {
         self.targets.iter().map(|t| t.size).sum()
     }
 
+    /// The names of the `-N.bin` parts this installer keeps its data in that aren't beside it (the first 100); none
+    /// when the .exe holds the data itself. [`extract`](Self::extract) and [`unpack`](Self::unpack) fail when they need
+    /// one of these.
+    pub fn missing_parts(&self) -> Vec<String> {
+        if self.data_offset != 0 {
+            return Vec::new();
+        }
+        let slices = SliceReader::new(self);
+        (0..=self.last_slice).filter(|&n| slices.find_slice(n).is_none()).take(100).map(|n| slices.slice_name(n)).collect()
+    }
+
     /// Extracts the game folder into `out` (created if needed), checking every file against the installer's
     /// checksums. `progress` gets (bytes written, total) as it goes.
     pub fn extract(&self, out: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<Extracted, Error> {
         let total = self.total_size();
-        // What each data entry becomes (identical data is stored once and may be installed under several names).
-        let mut uses: HashMap<usize, Vec<Use>> = HashMap::new();
-        for (t, target) in self.targets.iter().enumerate() {
-            let path = out.join(&target.rel);
-            let multi = target.parts.len() > 1;
-            let mut offset = 0;
-            for (p, part) in target.parts.iter().enumerate() {
-                let size = part.inflate.map_or(self.data[part.data].file_size, |(n, _)| n);
-                uses.entry(part.data).or_default().push(Use {
-                    target: t,
-                    part: p,
-                    path: path.clone(),
-                    offset,
-                    size,
-                    multi,
-                    inflate: part.inflate.is_some(),
-                    md5: part.inflate.and_then(|(_, m)| m),
-                });
-                offset += size;
-            }
-            if multi {
-                // Parts may come in any order, so the file is sized up front and each part written in place.
-                create(&path)?.set_len(target.size).map_err(|e| io_err(&path, e))?;
-            }
+        for t in self.targets.iter().filter(|t| t.parts.len() > 1) {
+            // Parts may come in any order, so the file is sized up front and each part written in place.
+            let path = out.join(&t.rel);
+            create(&path)?.set_len(t.size).map_err(|e| io_err(&path, e))?;
         }
-        // Chunks in file order, each with its data entries sorted by offset.
-        let mut chunks: Vec<((u32, u32), Vec<usize>)> = Vec::new();
-        for &d in uses.keys() {
-            let e = &self.data[d];
-            if e.encrypted {
-                return Err(Error::Unsupported("this installer is password-protected; extract it with innoextract".into()));
-            }
-            let key = (e.first_slice, e.chunk_offset);
-            match chunks.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, v)) => v.push(d),
-                None => chunks.push((key, vec![d])),
-            }
-        }
-        chunks.sort_by_key(|(k, _)| *k);
-        for (_, v) in &mut chunks {
-            v.sort_by_key(|&d| (self.data[d].file_offset, self.data[d].file_size));
-        }
+        let chunks = self.chunks(&|t, _| Some(Output::Disk(out.join(&self.targets[t].rel))))?;
 
         // Chunks are independent, so they're extracted on several threads. A multi-part file's whole-file MD5 is
         // computed as its parts are written in order, so chunks sharing a multi-part file form one job, done in file
         // order by one thread.
         let mut group: Vec<usize> = (0..chunks.len()).collect();
         let mut first_chunk: HashMap<usize, usize> = HashMap::new();
-        for (c, (_, entries)) in chunks.iter().enumerate() {
-            for u in entries.iter().flat_map(|d| &uses[d]).filter(|u| u.multi) {
+        for (c, chunk) in chunks.iter().enumerate() {
+            for u in chunk.files.iter().flat_map(|f| &f.uses).filter(|u| u.multi) {
                 let g = *first_chunk.entry(u.target).or_insert(group[c]);
                 let old = group[c];
                 for x in group.iter_mut().filter(|x| **x == old) {
@@ -239,24 +233,18 @@ impl Installer {
         }
         let mut jobs: Vec<(u64, Vec<ChunkJob>)> = Vec::new();
         let mut job_of: HashMap<usize, usize> = HashMap::new();
-        for (c, (_, entries)) in chunks.iter().enumerate() {
+        for (c, chunk) in chunks.into_iter().enumerate() {
             let j = *job_of.entry(group[c]).or_insert_with(|| {
                 jobs.push((0, Vec::new()));
                 jobs.len() - 1
             });
-            let files = entries.iter().map(|&d| PendingFile::new(&self.data[d], uses.remove(&d).unwrap_or_default())).collect();
-            jobs[j].0 += self.data[entries[0]].chunk_size;
-            jobs[j].1.push(ChunkJob { first: entries[0], files });
+            jobs[j].0 += self.data[chunk.first].chunk_size;
+            jobs[j].1.push(chunk);
         }
         // Biggest last: workers pop from the end, so the long jobs start first.
         jobs.sort_by_key(|j| j.0);
         let queue = Mutex::new(jobs);
-        let states = Mutex::new(
-            self.targets
-                .iter()
-                .map(|t| TargetState { next_part: 0, md5: (t.parts.len() > 1 && t.md5.is_some()).then(Md5::new), in_order: true })
-                .collect::<Vec<_>>(),
-        );
+        let states = self.target_states(true);
         let written = AtomicU64::new(0);
         let failed = AtomicBool::new(false);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
@@ -304,15 +292,121 @@ impl Installer {
         Ok(done)
     }
 
+    /// Gives `piece` the files `want` picks (by their path below the game folder) without writing anything or
+    /// starting a thread: each file's path, its next bytes, and whether they are its last. A file comes in the pieces
+    /// the installer cuts it into (about 10 MiB each in GOG's), in order; other files' may come between. Every piece is
+    /// checked against the installer's checksums, but a whole file only with its last: nothing given is good until
+    /// this returns `Ok`. What `piece` stops with ends the unpacking. What isn't wanted isn't read where the installer
+    /// packs it on its own, as GOG's does. `progress` gets (bytes unpacked, total) as it goes.
+    pub fn unpack(
+        &self,
+        want: &dyn Fn(&Path) -> bool,
+        piece: OnPiece,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Extracted, Error> {
+        /// A file's pieces still to come, the ones that came before their turn, and the MD5 of those given.
+        struct Coming {
+            pieces: VecDeque<Buffer>,
+            ready: VecDeque<bool>,
+            md5: Option<Md5>,
+        }
+        let mut coming: BTreeMap<usize, Coming> = BTreeMap::new();
+        let mut total = 0;
+        for (t, target) in self.targets.iter().enumerate().filter(|(_, t)| want(&t.rel)) {
+            total = target.size.saturating_add(total);
+            coming.insert(t, Coming {
+                pieces: target.parts.iter().map(|_| Buffer::default()).collect(),
+                ready: target.parts.iter().map(|_| false).collect(),
+                // A one-part file's MD5 is its part's, checked with it.
+                md5: (target.parts.len() > 1 && target.md5.is_some()).then(Md5::new),
+            });
+        }
+        let files = coming.len();
+        let chunks = self.chunks(&|t, p| Some(Output::Memory(self.targets[t].rel.clone(), coming.get(&t)?.pieces[p].clone())))?;
+        let states = self.target_states(false);
+        let written = AtomicU64::new(0);
+        let mut slices = SliceReader::new(self);
+        for chunk in chunks {
+            let parts: Vec<(usize, usize)> = chunk.files.iter().flat_map(|f| f.uses.iter().map(|u| (u.target, u.part))).collect();
+            self.extract_chunk(&mut slices, chunk, &states, &written)?;
+            progress(written.load(Ordering::Relaxed), total);
+            for (t, part) in parts {
+                let target = &self.targets[t];
+                let Some(file) = coming.get_mut(&t) else { continue };
+                let given = target.parts.len() - file.pieces.len();
+                file.ready[part - given] = true;
+                while file.ready.front() == Some(&true) {
+                    file.ready.pop_front();
+                    let data = file.pieces.pop_front().map(|b| std::mem::take(&mut *lock(&b))).unwrap_or_default();
+                    if let Some(m) = &mut file.md5 {
+                        m.update(&data);
+                    }
+                    let last = file.pieces.is_empty();
+                    if last && file.md5.take().is_some_and(|m| Some(m.digest()) != target.md5) {
+                        return Err(mismatch(&target.rel));
+                    }
+                    piece(&target.rel, data, last)?;
+                }
+            }
+        }
+        Ok(Extracted { files, bytes: written.into_inner() })
+    }
+
+    /// The chunks holding the parts `to` gives a place for (by target and part), in the order they are stored, each
+    /// with its data entries sorted by offset.
+    fn chunks(&self, to: &dyn Fn(usize, usize) -> Option<Output>) -> Result<Vec<ChunkJob>, Error> {
+        // What each data entry becomes (identical data is stored once and may be installed under several names).
+        let mut uses: HashMap<usize, Vec<Use>> = HashMap::new();
+        for (t, target) in self.targets.iter().enumerate() {
+            let mut offset = 0;
+            for (p, part) in target.parts.iter().enumerate() {
+                let size = part.inflate.map_or(self.data[part.data].file_size, |(n, _)| n);
+                if let Some(to) = to(t, p) {
+                    uses.entry(part.data).or_default().push(Use {
+                        target: t,
+                        part: p,
+                        to,
+                        offset,
+                        size,
+                        multi: target.parts.len() > 1,
+                        inflate: part.inflate.is_some(),
+                        md5: part.inflate.and_then(|(_, m)| m),
+                    });
+                }
+                offset += size;
+            }
+        }
+        let mut chunks: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+        for &d in uses.keys() {
+            let e = &self.data[d];
+            if e.encrypted {
+                return Err(Error::Unsupported("this installer is password-protected; extract it with innoextract".into()));
+            }
+            chunks.entry((e.first_slice, e.chunk_offset)).or_default().push(d);
+        }
+        let job = |mut entries: Vec<usize>| {
+            entries.sort_by_key(|&d| (self.data[d].file_offset, self.data[d].file_size));
+            let files = entries.iter().map(|&d| PendingFile::new(&self.data[d], uses.remove(&d).unwrap_or_default())).collect();
+            ChunkJob { first: entries[0], files }
+        };
+        Ok(chunks.into_values().map(job).collect())
+    }
+
+    /// Every target's state at the start, its whole-file MD5 to be computed when `md5`.
+    fn target_states(&self, md5: bool) -> Mutex<Vec<TargetState>> {
+        let state = |t: &Target| TargetState { next_part: 0, md5: (md5 && t.parts.len() > 1 && t.md5.is_some()).then(Md5::new), in_order: true };
+        Mutex::new(self.targets.iter().map(state).collect())
+    }
+
     fn io(&self, e: io::Error) -> Error {
         io_err(&self.path, e)
     }
 
     /// A worker of [`Installer::extract`]: takes jobs from `queue` until it's empty or another worker failed.
     fn extract_jobs(&self, queue: &Mutex<Vec<(u64, Vec<ChunkJob>)>>, states: &Mutex<Vec<TargetState>>, written: &AtomicU64, failed: &AtomicBool) -> Result<(), Error> {
-        let mut slices = SliceReader::new(self)?;
+        let mut slices = SliceReader::new(self);
         loop {
-            let Some((_, job)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return Ok(()) };
+            let Some((_, job)) = lock(queue).pop() else { return Ok(()) };
             for chunk in job {
                 if failed.load(Ordering::Relaxed) {
                     return Ok(());
@@ -344,7 +438,7 @@ impl Installer {
         }
         sink.feed(&[])?;
         if sink.next < sink.files.len() {
-            let name = sink.files[sink.next].uses.first().map(|u| u.path.display().to_string()).unwrap_or_default();
+            let name = sink.files[sink.next].uses.first().map(|u| u.to.path().display().to_string()).unwrap_or_default();
             let why = result.err().map(|e| e.to_string()).unwrap_or_else(|| "data ended early".into());
             return Err(Error::Invalid(format!("{}: decompressing {name}: {why}", self.path.display())));
         }
@@ -775,10 +869,11 @@ fn parse_headers(primary: &[u8], secondary: &[u8], v: u32) -> Result<Installer, 
     }
     let mut d = Cur { b: secondary, pos: 0 };
     let mut data = Vec::with_capacity(data_entries as usize);
+    let mut last_slice = 0;
     for _ in 0..data_entries {
         let mut entry = || -> Result<DataEntry, Error> {
             let first_slice = d.u32()?;
-            let _last_slice = d.u32()?;
+            last_slice = last_slice.max(d.u32()?);
             let chunk_offset = d.u32()?;
             let file_offset = d.u64()?;
             let file_size = d.u64()?;
@@ -807,11 +902,13 @@ fn parse_headers(primary: &[u8], secondary: &[u8], v: u32) -> Result<Installer, 
     let targets = plan(&file_entries, &data)?;
     Ok(Installer {
         path: PathBuf::new(),
+        on_disk: true,
         version_text: String::new(),
         app_name,
         compression,
         slices_per_disk: slices_per_disk.max(1),
         data_offset: 0,
+        last_slice,
         data,
         targets,
     })
@@ -820,34 +917,54 @@ fn parse_headers(primary: &[u8], secondary: &[u8], v: u32) -> Result<Installer, 
 /// Reads the file data across the .exe's embedded payload or the `-N.bin` parts.
 struct SliceReader {
     exe: PathBuf,
+    on_disk: bool,
     embedded_at: u32,
     slices_per_disk: u32,
+    /// The part being read, its number and its length.
     file: Option<(u32, BufReader<File>, u64)>,
 }
 
 impl SliceReader {
-    fn new(inst: &Installer) -> Result<SliceReader, Error> {
-        Ok(SliceReader { exe: inst.path.clone(), embedded_at: inst.data_offset, slices_per_disk: inst.slices_per_disk, file: None })
+    fn new(inst: &Installer) -> SliceReader {
+        SliceReader {
+            exe: inst.path.clone(),
+            on_disk: inst.on_disk,
+            embedded_at: inst.data_offset,
+            slices_per_disk: inst.slices_per_disk,
+            file: None,
+        }
     }
 
-    /// `setup_x.exe` -> `setup_x-1.bin` (or `-1a.bin` .. with several slices per disk), matched case-insensitively.
-    fn slice_path(&self, slice: u32) -> Result<PathBuf, Error> {
+    /// `setup_x.exe` -> `setup_x-1.bin` (or `-1a.bin` .. with several slices per disk).
+    fn slice_name(&self, slice: u32) -> String {
         let stem = self.exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let name = if self.slices_per_disk <= 1 {
+        if self.slices_per_disk <= 1 {
             format!("{stem}-{}.bin", slice + 1)
         } else {
             let minor = (b'a' + (slice % self.slices_per_disk) as u8) as char;
             format!("{stem}-{}{minor}.bin", slice / self.slices_per_disk + 1)
-        };
-        let dir = self.exe.parent().unwrap_or(Path::new("."));
-        if let Ok(p) = crate::files::on_disk(|| crate::find_in_dir(dir, &name)) {
-            return Ok(p);
         }
-        Err(Error::Invalid(format!(
-            "this installer keeps its data in {name}, which isn't next to it in {}; download it from GOG too and put \
-             it in the same folder",
-            dir.display()
-        )))
+    }
+
+    fn dir(&self) -> &Path {
+        self.exe.parent().unwrap_or(Path::new("."))
+    }
+
+    /// The part beside the installer, its name matched case-insensitively.
+    fn find_slice(&self, slice: u32) -> Option<PathBuf> {
+        let find = || crate::find_in_dir(self.dir(), &self.slice_name(slice)).ok();
+        if self.on_disk { files::on_disk(find) } else { find() }
+    }
+
+    fn slice_path(&self, slice: u32) -> Result<PathBuf, Error> {
+        self.find_slice(slice).ok_or_else(|| {
+            Error::Invalid(format!(
+                "this installer keeps its data in {}, which isn't next to it in {}; download it from GOG too and put \
+                 it in the same folder",
+                self.slice_name(slice),
+                self.dir().display()
+            ))
+        })
     }
 
     fn open(&mut self, slice: u32) -> Result<(), Error> {
@@ -858,14 +975,12 @@ impl SliceReader {
             if slice != 0 {
                 return Err(Error::Invalid("file data refers past the installer's single part".into()));
             }
-            let f = File::open(&self.exe).map_err(|e| io_err(&self.exe, e))?;
-            let len = f.metadata().map_err(|e| io_err(&self.exe, e))?.len();
+            let (f, len) = open_file(&self.exe, self.on_disk)?;
             self.file = Some((0, BufReader::with_capacity(1 << 16, f), len));
             return Ok(());
         }
         let path = self.slice_path(slice)?;
-        let mut f = File::open(&path).map_err(|e| io_err(&path, e))?;
-        let len = f.metadata().map_err(|e| io_err(&path, e))?.len();
+        let (mut f, len) = open_file(&path, self.on_disk)?;
         let mut h = [0u8; 12];
         f.read_exact(&mut h).map_err(|e| io_err(&path, e))?;
         let size = u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64;
@@ -907,11 +1022,74 @@ impl Read for SliceReader {
     }
 }
 
+/// A file of the installer's, open.
+type File = Box<dyn ReadSeek>;
+
+/// A file of the installer's and its length, from the disk or the program's [`files::FileSource`].
+fn open_file(path: &Path, on_disk: bool) -> Result<(File, u64), Error> {
+    let open = || {
+        let mut f = files::open(path)?;
+        let len = f.seek(SeekFrom::End(0))?;
+        f.rewind()?;
+        Ok((f, len))
+    };
+    if on_disk { files::on_disk(open) } else { open() }.map_err(|e| io_err(path, e))
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A part unpacked in memory, grown as its bytes come.
+type Buffer = Arc<Mutex<Vec<u8>>>;
+
+/// Where a part goes.
+enum Output {
+    Disk(PathBuf),
+    /// In memory, with its file's path below the game folder (for messages).
+    Memory(PathBuf, Buffer),
+}
+
+impl Output {
+    fn path(&self) -> &Path {
+        let (Output::Disk(path) | Output::Memory(path, _)) = self;
+        path
+    }
+
+    /// Takes a wrong result off the disk again.
+    fn discard(&self) {
+        if let Output::Disk(path) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes into a [`Buffer`], no further than the part's `size`.
+struct BufferWriter {
+    buffer: Buffer,
+    size: u64,
+}
+
+impl Write for BufferWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut buffer = lock(&self.buffer);
+        if (buffer.len() + data.len()) as u64 > self.size {
+            return Err(io::Error::other("it unpacks past its stated size"));
+        }
+        buffer.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// One way a data entry is installed: as a whole file, or as a part of one.
 struct Use {
     target: usize,
     part: usize,
-    path: PathBuf,
+    to: Output,
     /// Where in the file the part goes, and how many bytes it makes there.
     offset: u64,
     size: u64,
@@ -931,7 +1109,7 @@ struct TargetState {
 
 /// An output file being written, counting and hashing what goes in.
 struct OutFile {
-    w: io::BufWriter<File>,
+    w: Box<dyn Write + Send>,
     path: PathBuf,
     written: u64,
     part_md5: Option<Md5>,
@@ -999,21 +1177,27 @@ impl PendingFile {
 
     fn open(&mut self, states: &Mutex<Vec<TargetState>>) -> Result<(), Error> {
         for u in &self.uses {
-            let file = if u.multi {
-                let mut f = fs::OpenOptions::new().write(true).open(&u.path).map_err(|e| io_err(&u.path, e))?;
-                f.seek(SeekFrom::Start(u.offset)).map_err(|e| io_err(&u.path, e))?;
-                f
-            } else {
-                create(&u.path)?
+            let w: Box<dyn Write + Send> = match &u.to {
+                Output::Memory(_, buffer) => Box::new(BufferWriter { buffer: buffer.clone(), size: u.size }),
+                Output::Disk(path) => {
+                    let file = if u.multi {
+                        let mut f = fs::OpenOptions::new().write(true).open(path).map_err(|e| io_err(path, e))?;
+                        f.seek(SeekFrom::Start(u.offset)).map_err(|e| io_err(path, e))?;
+                        f
+                    } else {
+                        create(path)?
+                    };
+                    Box::new(io::BufWriter::with_capacity(1 << 16, file))
+                }
             };
             let whole_md5 = {
-                let s = &mut states.lock().unwrap_or_else(|e| e.into_inner())[u.target];
+                let s = &mut lock(states)[u.target];
                 s.in_order &= s.next_part == u.part;
                 if s.in_order { s.md5.take() } else { None }
             };
             let out = OutFile {
-                w: io::BufWriter::with_capacity(1 << 16, file),
-                path: u.path.clone(),
+                w,
+                path: u.to.path().to_path_buf(),
                 written: 0,
                 part_md5: u.md5.map(|_| Md5::new()),
                 whole_md5,
@@ -1071,22 +1255,22 @@ impl PendingFile {
                 Writer::Stored(o) => o,
                 Writer::Inflate(z) => {
                     let before = z.get_ref().written;
-                    let o = z.finish().map_err(|e| Error::Invalid(format!("{}: {e}{MISMATCH_HINT}", u.path.display())))?;
+                    let o = z.finish().map_err(|e| Error::Invalid(format!("{}: {e}{MISMATCH_HINT}", u.to.path().display())))?;
                     produced += o.written - before;
                     o
                 }
             };
-            out.flush().map_err(|e| io_err(&u.path, e))?;
+            out.flush().map_err(|e| io_err(u.to.path(), e))?;
             let part_ok = match (out.part_md5.take(), u.md5) {
                 (Some(m), Some(want)) => m.digest() == want,
                 _ => true,
             };
             if !sha1_ok || !part_ok || out.written != u.size {
                 drop(out);
-                let _ = fs::remove_file(&u.path);
-                return Err(mismatch(&u.path));
+                u.to.discard();
+                return Err(mismatch(u.to.path()));
             }
-            let s = &mut states.lock().unwrap_or_else(|e| e.into_inner())[u.target];
+            let s = &mut lock(states)[u.target];
             if s.in_order && s.next_part == u.part {
                 s.md5 = out.whole_md5.take();
                 s.next_part += 1;
@@ -1104,7 +1288,7 @@ fn mismatch(path: &Path) -> Error {
 
 /// MD5 of a file already written.
 fn md5_file(path: &Path) -> Result<[u8; 16], Error> {
-    let mut f = File::open(path).map_err(|e| io_err(path, e))?;
+    let mut f = fs::File::open(path).map_err(|e| io_err(path, e))?;
     let mut m = Md5::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
@@ -1116,11 +1300,11 @@ fn md5_file(path: &Path) -> Result<[u8; 16], Error> {
     }
 }
 
-fn create(path: &Path) -> Result<File, Error> {
+fn create(path: &Path) -> Result<fs::File, Error> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
     }
-    File::create(path).map_err(|e| io_err(path, e))
+    fs::File::create(path).map_err(|e| io_err(path, e))
 }
 
 /// Routes a chunk's decompressed bytes into its files. Stops the decoder (with an error) once every file is done.
@@ -1547,9 +1731,42 @@ mod tests {
         assert_eq!(fs::read(out.join("sub/big.vol")).unwrap(), big);
         assert!(!out.join("german.txt").exists() && !out.join("__redist").exists());
 
+        // In memory: the same files in their pieces, the second of big.vol held back until the first came.
+        type Pieces = Vec<(PathBuf, Vec<u8>, bool)>;
+        let unpack = |inst: &Installer, want: &dyn Fn(&Path) -> bool| {
+            let (mut got, mut last) = (Pieces::new(), (0, 0));
+            let mut piece = |p: &Path, data, last| {
+                got.push((p.to_path_buf(), data, last));
+                Ok(())
+            };
+            inst.unpack(want, &mut piece, &mut |d, t| last = (d, t)).map(|done| (got, done, last))
+        };
+        let big_vol: PathBuf = ["sub", "big.vol"].iter().collect();
+        let (got, done, last) = unpack(&inst, &|_| true).unwrap();
+        let want: Pieces = vec![
+            ("goggame.ico".into(), b"plain".to_vec(), true),
+            ("game.dat".into(), small.clone(), true),
+            (big_vol.clone(), big1.to_vec(), false),
+            (big_vol.clone(), big2.to_vec(), true),
+        ];
+        assert_eq!(got, want);
+        assert_eq!((done.files, done.bytes, last), (3, inst.total_size(), (inst.total_size(), inst.total_size())));
+        let (got, done, last) = unpack(&inst, &|p| p == big_vol).unwrap();
+        assert_eq!(got, want[2..]);
+        assert_eq!((done.files, done.bytes, last), (1, 30_000, (30_000, 30_000)));
+        // What the caller stops with ends it.
+        let mut calls = 0;
+        let mut stop = |_: &Path, _: Vec<u8>, _: bool| {
+            calls += 1;
+            Err(Error::Invalid("full".into()))
+        };
+        assert!(inst.unpack(&|_| true, &mut stop, &mut |_, _| {}).unwrap_err().to_string().contains("full"));
+        assert_eq!(calls, 1);
+
         // A wrong file MD5 is caught even though every part checks out.
         let i = inst.targets.iter().position(|t| t.parts.len() == 2).unwrap();
         inst.targets[i].md5.as_mut().unwrap()[0] ^= 1;
+        assert!(unpack(&inst, &|_| true).unwrap_err().to_string().contains("checksum mismatch"));
         let err = inst.extract(&dir.join("out2"), &mut |_, _| {}).unwrap_err().to_string();
         assert!(err.contains("checksum mismatch"), "{err}");
         let _ = fs::remove_dir_all(&dir);
@@ -1561,9 +1778,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("op2-inno-parts-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Setup_X-1.BIN"), b"").unwrap();
-        let parts = SliceReader { exe: dir.join("setup_x.exe"), embedded_at: 0, slices_per_disk: 1, file: None };
-        let found = crate::files::reading_from(Some(&crate::files::NoFiles), || parts.slice_path(0));
+        let parts = SliceReader { exe: dir.join("setup_x.exe"), on_disk: true, embedded_at: 0, slices_per_disk: 1, file: None };
+        let found = files::reading_from(Some(&files::NoFiles), || parts.slice_path(0));
         assert_eq!(found.unwrap(), dir.join("Setup_X-1.BIN"));
+        // Opened from the program's source, they are looked for there.
+        let parts = SliceReader { on_disk: false, ..parts };
+        assert!(files::reading_from(Some(&files::NoFiles), || parts.find_slice(0)).is_none());
+
+        let (p, s) = gog_562_headers(&[], &[b"x".to_vec()]);
+        let mut inst = parse_headers(&p, &s, ver(5, 6, 2, 0)).unwrap();
+        inst.path = dir.join("setup_x.exe");
+        assert!(inst.missing_parts().is_empty());
+        inst.last_slice = 2;
+        assert_eq!(inst.missing_parts(), ["setup_x-2.bin", "setup_x-3.bin"]);
+        inst.data_offset = 1000;
+        assert!(inst.missing_parts().is_empty(), "the .exe holds the data");
         let _ = fs::remove_dir_all(&dir);
     }
 

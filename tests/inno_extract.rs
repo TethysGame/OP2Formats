@@ -11,6 +11,7 @@
 //! unmanifested .exe whose name contains one (installer detection), and the test binary takes this file's name.
 #![cfg(feature = "inno")]
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -69,6 +70,26 @@ fn gog_installer_extracts_to_a_complete_install() {
     assert!(check.ok(), "missing {:?}", check.missing);
     assert_eq!(check.release, install::Release::Gog);
     eprintln!("extracted: {}", check.describe());
+
+    // Unpacked in memory, without the movies: the same files.
+    let game = |p: &Path| !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"));
+    let (mut files, mut biggest) = (0, 0);
+    let mut so_far: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    let mut piece = |p: &Path, data: Vec<u8>, last: bool| {
+        biggest = biggest.max(data.len());
+        so_far.entry(p.to_path_buf()).or_default().extend(data);
+        if last {
+            assert!(fs::read(out.0.join(p)).unwrap() == so_far.remove(p).unwrap(), "{} differs", p.display());
+            files += 1;
+        }
+        Ok(())
+    };
+    let inst = Installer::open_from_source(&path).unwrap();
+    let t = std::time::Instant::now();
+    let done = inst.unpack(&game, &mut piece, &mut |_, _| {}).unwrap();
+    eprintln!("unpacked in memory: {} files, {} bytes, pieces up to {biggest}, {:?}", done.files, done.bytes, t.elapsed());
+    assert_eq!(done.files, inst.game_files().iter().filter(|(p, _)| game(p)).count());
+    assert_eq!(done.files, files);
 }
 
 /// Every file below `dir`, relative, with its bytes.
